@@ -219,7 +219,7 @@ export async function syncComments(accountId: string) {
   const acc = await accountCtx(accountId);
   const pub = publisherFor(acc.platform);
   if (!pub.listRecentComments) return { added: 0, marked: 0 };
-  const list = await pub.listRecentComments(acc.external_id, acc.token, { maxMedia: 12, sinceDays: 14 });
+  const list = await pub.listRecentComments(acc.external_id, acc.token, { maxMedia: 30, sinceDays: 14 });
   let added = 0, marked = 0;
   for (const c of list) {
     const ours = c.replies.some((r) => r.username && acc.username && r.username.toLowerCase() === acc.username.toLowerCase());
