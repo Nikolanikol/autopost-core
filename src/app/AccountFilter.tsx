@@ -7,17 +7,19 @@ export async function AccountFilter({
   base,
   active,
   params = {},
+  extra = [],
 }: {
   workspaceId: string;
   base: string;
   active?: string | null;
   params?: Record<string, string>;
+  extra?: { id: string; label: string }[];
 }) {
   const accounts = await q<{ id: string; username: string | null }>(
     "select id, username from social_accounts where workspace_id=$1 order by username",
     [workspaceId]
   );
-  if (accounts.length < 2) return null;
+  if (accounts.length + extra.length < 2) return null;
   const href = (id?: string) => {
     const p = new URLSearchParams({ ...params, ...(id ? { account: id } : {}) });
     const qs = p.toString();
@@ -28,6 +30,9 @@ export async function AccountFilter({
       <Link href={href()} className={`pill ${!active ? "on" : ""}`}>Все аккаунты</Link>
       {accounts.map((a) => (
         <Link key={a.id} href={href(a.id)} className={`pill ${active === a.id ? "on" : ""}`}>@{a.username}</Link>
+      ))}
+      {extra.map((a) => (
+        <Link key={a.id} href={href(a.id)} className={`pill ${active === a.id ? "on" : ""}`}>{a.label}</Link>
       ))}
     </div>
   );

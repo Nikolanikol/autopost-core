@@ -73,13 +73,13 @@ const INSERT = `insert into media (workspace_id, kind, public_url, storage_key, 
 
 export async function registerMediaUrl(workspaceId: string, url: string) {
   // Тот же URL уже регистрировали — переиспользуем запись, а не плодим дубли в медиатеке.
-  const existing = await one<{ id: string }>(
+  const existing = await one<{ id: string; public_url: string; kind: "image" | "video" }>(
     "select * from media where workspace_id=$1 and public_url=$2 order by created_at desc limit 1",
     [workspaceId, url]
   );
   if (existing) return existing;
   const p = await probeUrl(url);
-  return one<{ id: string }>(INSERT, [
+  return one<{ id: string; public_url: string; kind: "image" | "video" }>(INSERT, [
     workspaceId, p.kind, url, null, p.mime, p.size, p.width ?? null, p.height ?? null, p.duration ?? null,
     JSON.stringify({ warnings: p.warnings, codecs: p.codecs ?? null }), "url", null,
   ]);

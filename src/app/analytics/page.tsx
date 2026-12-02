@@ -100,7 +100,10 @@ export default async function AnalyticsPage({
   if (accounts.length === 0) {
     return (
       <>
-        <h1>Аналитика</h1>
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <h1 style={{ margin: 0 }}>Аналитика</h1>
+          <Link href="/analytics/buffer"><Button className="ghost">Buffer</Button></Link>
+        </div>
         <div className="card muted">Нет Instagram-аккаунтов. Подключите аккаунт на странице «Аккаунты».</div>
       </>
     );
@@ -194,13 +197,16 @@ export default async function AnalyticsPage({
     <>
       <div className="row" style={{ justifyContent: "space-between" }}>
         <h1 style={{ margin: 0 }}>Аналитика</h1>
-        <form action={refreshAnalyticsAction} className="row" style={{ gap: 8 }}>
-          <input type="hidden" name="account_id" value={acc.id} />
-          <span className="muted small hide-sm">
-            {lastSync?.t ? `Обновлено: ${new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeStyle: "short" }).format(lastSync.t)}` : "Данных ещё нет"}
-          </span>
-          <Button className="ghost small" style={{ padding: "4px 12px" }}>Обновить</Button>
-        </form>
+        <div className="row" style={{ gap: 8 }}>
+          <Link href="/analytics/buffer"><Button className="ghost">Buffer</Button></Link>
+          <form action={refreshAnalyticsAction} className="row" style={{ gap: 8 }}>
+            <input type="hidden" name="account_id" value={acc.id} />
+            <span className="muted small hide-sm">
+              {lastSync?.t ? `Обновлено: ${new Intl.DateTimeFormat("ru-RU", { dateStyle: "short", timeStyle: "short" }).format(lastSync.t)}` : "Данных ещё нет"}
+            </span>
+            <Button className="ghost small" style={{ padding: "4px 12px" }}>Обновить</Button>
+          </form>
+        </div>
       </div>
 
       <div className="row" style={{ margin: "12px 0", gap: 8 }}>

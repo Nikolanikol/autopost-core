@@ -8,6 +8,7 @@ import { defaultWorkspaceId, one, q } from "@/lib/db";
 import { registerUpload } from "@/lib/media";
 import { emit, getTelegram, sendTelegram, type EventName } from "@/lib/notify";
 import { cancelPost, createPost, reschedulePost, retryTarget, ValidationError } from "@/lib/posts";
+import { BufferApiError, createBufferPost, listBufferChannels, rescheduleBufferPost } from "@/lib/bufferApi";
 import { nextFreeSlot, workspaceTz } from "@/lib/slots";
 import { fmtIn, normalizeTz, tzLabel } from "@/lib/tz";
 
@@ -23,7 +24,8 @@ export async function createPostAction(_: FormState, fd: FormData): Promise<Form
     const ws = await defaultWorkspaceId();
     const type = String(fd.get("type") || "auto");
     const accountIds = fd.getAll("account_id").map(String);
-    if (accountIds.length === 0) return { error: "Выберите хотя бы один аккаунт" };
+    const bufferChannelIds = [...new Set(fd.getAll("buffer_channel_id").map(String))];
+    if (accountIds.length === 0 && bufferChannelIds.length === 0) return { error: "Выберите хотя бы один канал" };
     const mediaId = String(fd.get("media_id") || "");
     const mediaUrl = String(fd.get("media_url") || "").trim();
     if (!mediaId && !mediaUrl) return { error: "Выберите медиа из медиатеки или укажите URL" };
@@ -34,23 +36,81 @@ export async function createPostAction(_: FormState, fd: FormData): Promise<Form
     if (fd.get("ai_generated") === "on") options.ai_generated = true;
     const coverRaw = String(fd.get("cover_sec") ?? "").trim();
     if (coverRaw && Number.isFinite(Number(coverRaw)) && Number(coverRaw) >= 0) options.cover_offset_ms = Math.round(Number(coverRaw) * 1000);
-    const r = await createPost(
-      ws,
-      {
-        caption: String(fd.get("caption") ?? ""),
-        media_ids: mediaId ? [mediaId] : [],
-        media_urls: !mediaId && mediaUrl ? [mediaUrl] : [],
-        targets: accountIds.map((account_id) => ({ account_id, options })),
-        schedule: String(fd.get("schedule_iso") || "now"),
-      },
-      "ui"
-    );
+    const caption = String(fd.get("caption") ?? "");
+    const schedule = String(fd.get("schedule_iso") || "now");
+    const preflightIssues: string[] = [];
+    let bufferChosen: Awaited<ReturnType<typeof listBufferChannels>>["channels"] = [];
+    let bufferAsset: { url: string; kind: "image" | "video" } | null = null;
+    if (bufferChannelIds.length) {
+      const { channels } = await listBufferChannels(ws);
+      bufferChosen = bufferChannelIds
+        .map((id) => channels.find((channel) => channel.id === id && !channel.isDisconnected))
+        .filter((channel): channel is NonNullable<typeof channel> => Boolean(channel));
+      for (const id of bufferChannelIds) if (!bufferChosen.some((channel) => channel.id === id)) preflightIssues.push(`Buffer-канал ${id} недоступен`);
+      const mediaItem = mediaId
+        ? await one<{ public_url: string; kind: "image" | "video" }>("select public_url, kind from media where workspace_id=$1 and id=$2", [ws, mediaId])
+        : mediaUrl
+          ? { public_url: mediaUrl, kind: /\.(mp4|mov|webm|m4v)(\?|$)/i.test(mediaUrl) ? "video" as const : "image" as const }
+          : null;
+      if (!mediaItem) return { error: "Не удалось загрузить выбранное медиа для Buffer" };
+      if (!mediaItem.public_url.startsWith("https://")) return { error: "Buffer требует публичную HTTPS-ссылку на файл; проверьте PUBLIC_BASE_URL" };
+      bufferAsset = { url: mediaItem.public_url, kind: mediaItem.kind };
+      bufferChosen = bufferChosen.filter((channel) => {
+        if (channel.isQueuePaused) {
+          preflightIssues.push(`Очередь Buffer для ${channel.displayName || channel.name} на паузе`);
+          return false;
+        }
+        if (["youtube", "tiktok"].includes(channel.service.toLowerCase()) && bufferAsset?.kind !== "video") {
+          preflightIssues.push(`${channel.service} требует видео`);
+          return false;
+        }
+        return true;
+      });
+    }
+    if (accountIds.length === 0 && bufferChosen.length === 0) return { error: "Нет доступных выбранных каналов", issues: preflightIssues };
+
+    let directPost: Awaited<ReturnType<typeof createPost>> | null = null;
+    if (accountIds.length) {
+      directPost = await createPost(
+        ws,
+        {
+          caption,
+          media_ids: mediaId ? [mediaId] : [],
+          media_urls: !mediaId && mediaUrl ? [mediaUrl] : [],
+          targets: accountIds.map((account_id) => ({ account_id, options })),
+          schedule,
+        },
+        "ui"
+      );
+    }
+
+    const issues = [...preflightIssues, ...(directPost?.warnings ?? []).map((w) => w.message)];
+    let bufferCreated = 0;
+    if (bufferChosen.length && bufferAsset) {
+      const results = await Promise.all(bufferChosen.map(async (channel) => {
+        try {
+          await createBufferPost(ws, {
+            channelId: channel.id,
+            text: caption,
+            assets: [bufferAsset!],
+            schedule: schedule === "now" ? "now" : schedule === "next_slot" ? "queue" : { at: new Date(schedule).toISOString() },
+          });
+          return { ok: true as const };
+        } catch (e) {
+          return { ok: false as const, error: `${channel.displayName || channel.name}: ${(e as Error).message}` };
+        }
+      }));
+      bufferCreated = results.filter((result) => result.ok).length;
+      issues.push(...results.filter((result): result is { ok: false; error: string } => !result.ok).map((result) => result.error));
+    }
+
+    if (!directPost && bufferCreated === 0) return { error: "Не удалось поставить пост в очередь", issues };
     revalidatePath("/");
     revalidatePath("/calendar");
     const tz = await workspaceTz(ws);
     return {
-      ok: `Пост поставлен в очередь на ${fmtIn(r.post?.scheduled_at ?? null, tz)} (${tzLabel(tz)})`,
-      issues: (r.warnings ?? []).map((w) => w.message),
+      ok: `${schedule === "now" ? "Публикация отправлена" : "Пост запланирован"}: ${accountIds.length ? `${accountIds.length} прямых` : ""}${accountIds.length && bufferCreated ? " + " : ""}${bufferCreated ? `${bufferCreated} Buffer` : ""} каналов${directPost ? ` · ${fmtIn(directPost.post?.scheduled_at ?? null, tz)} (${tzLabel(tz)})` : ""}`,
+      issues,
     };
   } catch (e) {
     return { error: "Не удалось создать пост", issues: msg(e) };
@@ -72,6 +132,15 @@ export async function cancelPostAction(fd: FormData) {
 export async function reschedulePostAction(postId: string, isoAt: string) {
   const at = new Date(isoAt);
   if (Number.isNaN(at.getTime()) || at.getTime() < Date.now()) return { error: "Нельзя перенести в прошлое" };
+  if (postId.startsWith("buffer:")) {
+    try {
+      await rescheduleBufferPost(await defaultWorkspaceId(), postId.slice("buffer:".length), at);
+      revalidatePath("/calendar");
+      return { ok: true };
+    } catch (e) {
+      return { error: (e as Error).message || "Не удалось перенести пост в Buffer" };
+    }
+  }
   const ok = await reschedulePost(postId, at);
   revalidatePath("/calendar");
   revalidatePath("/");
@@ -81,6 +150,34 @@ export async function reschedulePostAction(postId: string, isoAt: string) {
 export async function previewNextSlotAction(accountId: string) {
   const at = await nextFreeSlot(await defaultWorkspaceId(), accountId);
   return at ? at.toISOString() : null;
+}
+
+export async function saveBufferConnectionAction(_: FormState, fd: FormData): Promise<FormState> {
+  const ws = await defaultWorkspaceId();
+  if (fd.get("disconnect") === "1") {
+    await q("update workspaces set settings = settings - 'buffer' where id=$1", [ws]);
+    revalidatePath("/channels");
+    revalidatePath("/posts/new");
+    revalidatePath("/calendar");
+    return { ok: "Buffer отключён от autopost-core" };
+  }
+
+  const key = String(fd.get("api_key") ?? "").trim();
+  if (!key) return { error: "Вставьте Buffer API key" };
+  try {
+    const result = await listBufferChannels(ws, key);
+    if (result.channels.length === 0) return { error: "Ключ принят, но в аккаунте Buffer пока нет подключённых каналов" };
+    const current = await one<{ settings: Record<string, any> }>("select settings from workspaces where id=$1", [ws]);
+    const settings = { ...(current?.settings ?? {}), buffer: { api_key_enc: encrypt(key) } };
+    await q("update workspaces set settings=$2::jsonb where id=$1", [ws, JSON.stringify(settings)]);
+    revalidatePath("/channels");
+    revalidatePath("/posts/new");
+    revalidatePath("/calendar");
+    return { ok: `Buffer подключён: найдено каналов ${result.channels.length}` };
+  } catch (e) {
+    if (e instanceof BufferApiError) return { error: "Не удалось проверить Buffer API key", issues: [e.message] };
+    return { error: "Не удалось подключить Buffer", issues: [(e as Error).message] };
+  }
 }
 
 /* ───────── Медиатека ───────── */

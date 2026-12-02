@@ -7,6 +7,7 @@ import { AccountFilter } from "../AccountFilter";
 import { AutoRefresh } from "../AutoRefresh";
 import { Calendar, type CalDay, type CalPost } from "./Calendar";
 import { Button } from "@/components/ui";
+import { BufferApiError, hasBufferApiKey, listBufferChannels, listBufferScheduledPosts } from "@/lib/bufferApi";
 
 export const dynamic = "force-dynamic";
 
@@ -17,8 +18,10 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
   const tz = await workspaceTz(ws);
   const now = wallTime(new Date(), tz);
   const sp = await searchParams;
-  const account = sp.account && /^[0-9a-f-]{36}$/i.test(sp.account) ? sp.account : null;
-  const acc = account ? `&account=${account}` : "";
+  const account = sp.account && sp.account.length <= 200 ? sp.account : null;
+  const directAccount = account && /^[0-9a-f-]{36}$/i.test(account) ? account : null;
+  const bufferAccount = account && !directAccount ? account : null;
+  const acc = account ? `&${new URLSearchParams({ account }).toString()}` : "";
   const m = sp.m?.match(/^(\d{4})-(\d{2})$/);
   const year = m ? +m[1] : now.year;
   const month = m ? +m[2] : now.month;
@@ -39,9 +42,26 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
   }
   const [fy, fm, fd] = days[0].key.split("-").map(Number);
   const [ly, lm, ld] = days[41].key.split("-").map(Number);
-  const rows = await listPostsBetween(ws, zonedToUtc(fy, fm, fd, 0, 0, tz), zonedToUtc(ly, lm, ld + 1, 0, 0, tz), account);
+  const [rows, hasBuffer] = await Promise.all([
+    listPostsBetween(ws, zonedToUtc(fy, fm, fd, 0, 0, tz), zonedToUtc(ly, lm, ld + 1, 0, 0, tz), directAccount),
+    hasBufferApiKey(ws),
+  ]);
+  let bufferChannels: Awaited<ReturnType<typeof listBufferChannels>>["channels"] = [];
+  let bufferRows: Awaited<ReturnType<typeof listBufferScheduledPosts>> = [];
+  let bufferError: string | null = null;
+  if (hasBuffer) {
+    try {
+      ({ channels: bufferChannels } = await listBufferChannels(ws));
+      const activeChannels = bufferChannels.filter((channel) => !channel.isDisconnected);
+      bufferRows = await listBufferScheduledPosts(ws, activeChannels.map((channel) => channel.id));
+    } catch (e) {
+      bufferError = e instanceof BufferApiError ? e.message : "Не удалось синхронизировать календарь Buffer";
+    }
+  }
 
-  const posts: CalPost[] = rows.map((p: any) => {
+  // Отменённые не показываем: при пересоздании поста старая версия остаётся в базе
+  // на то же время и в календаре выглядела как дубль.
+  const directPosts: CalPost[] = (bufferAccount ? [] : rows).filter((p: any) => p.status !== "canceled").map((p: any) => {
     const w = wallTime(p.scheduled_at, tz);
     return {
       id: p.id,
@@ -53,6 +73,27 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
       accounts: p.targets.map((t: any) => `@${t.username}`).join(", "),
     };
   });
+  const channelLabels = new Map(bufferChannels.map((channel) => [channel.id, `${channel.service} · ${channel.displayName || channel.name}`]));
+  const bufferPosts: CalPost[] = (directAccount ? [] : bufferRows)
+    .filter((p) => p.dueAt && (!bufferAccount || p.channelId === bufferAccount))
+    .filter((p) => {
+      const key = dayKey(new Date(p.dueAt!), tz);
+      return key >= days[0].key && key <= days[41].key;
+    })
+    .map((p) => {
+      const at = new Date(p.dueAt!);
+      const w = wallTime(at, tz);
+      return {
+        id: `buffer:${p.id}`,
+        status: "scheduled",
+        at: at.toISOString(),
+        day: dayKey(at, tz),
+        time: `${String(w.hour).padStart(2, "0")}:${String(w.minute).padStart(2, "0")}`,
+        caption: p.text?.slice(0, 80) ?? "",
+        accounts: channelLabels.get(p.channelId) ?? `${p.channel.service} · ${p.channel.name}`,
+      };
+    });
+  const posts = [...directPosts, ...bufferPosts].sort((a, b) => a.at.localeCompare(b.at));
 
   const prev = month === 1 ? `${year - 1}-12` : `${year}-${String(month - 1).padStart(2, "0")}`;
   const next = month === 12 ? `${year + 1}-01` : `${year}-${String(month + 1).padStart(2, "0")}`;
@@ -71,9 +112,19 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
           <Link href="/posts/new"><Button>+ Пост</Button></Link>
         </div>
       </div>
-      <AccountFilter workspaceId={ws} base="/calendar" active={account} params={sp.m ? { m: sp.m } : {}} />
+      <AccountFilter
+        workspaceId={ws}
+        base="/calendar"
+        active={account}
+        params={sp.m ? { m: sp.m } : {}}
+        extra={bufferChannels.filter((channel) => !channel.isDisconnected).map((channel) => ({
+          id: channel.id,
+          label: `${channel.service} · ${channel.displayName || channel.name}`,
+        }))}
+      />
+      {bufferError && <div className="alert bad">Календарь Buffer не обновлён: {bufferError}</div>}
       <p className="muted small">
-        Часовой пояс: {tz}. Запланированные посты можно перетаскивать на другой день — время сохранится.
+        Часовой пояс: {tz}. Здесь вместе показаны внутренняя очередь и запланированные публикации Buffer. Их можно перетаскивать на другой день.
       </p>
       <Calendar days={days} posts={posts} tz={tz} />
     </>

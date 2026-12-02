@@ -46,17 +46,26 @@ db/migrations/        SQL-схема
 |---|---|---|
 | GET | `/api/v1/accounts` | аккаунты (их `id` нужны для `targets`) |
 | POST | `/api/v1/media` | `{url}` или multipart `file` → проверка и регистрация медиа |
-| POST | `/api/v1/posts` | создать пост (см. ниже) |
+| POST | `/api/v1/posts` | создать пост в одном или нескольких прямых аккаунтах и/или Buffer-каналах |
 | GET | `/api/v1/posts` | последние посты со статусами |
 | GET | `/api/v1/posts/:id` | статус поста и каждой цели, ссылки |
 | PATCH | `/api/v1/posts/:id` | перенести запланированный пост: `{"scheduled_at": "…+09:00"}` |
 | DELETE | `/api/v1/posts/:id` | отменить неопубликованные цели |
+| GET | `/api/v1/buffer/channels` | список каналов подключённой организации Buffer |
+| POST | `/api/v1/buffer/posts` | один пост сразу в очереди выбранных Threads, YouTube и TikTok каналов Buffer |
+
+Buffer подключается в интерфейсе **Каналы** с персональным API key; сервер также может получить ключ
+из `BUFFER_API_KEY`. Threads, YouTube и TikTok работают через Buffer. Один запрос `/api/v1/posts`
+может адресовать внутренние аккаунты `targets` и Buffer `buffer_channel_ids`; подробности, лимиты и
+пример — в [docs/BUFFER_API.md](docs/BUFFER_API.md). Календарь объединяет события обеих систем, при этом
+их очереди и история публикаций остаются отдельными.
 
 ```json
 {
   "caption": "Текст",
   "media_urls": ["https://…/reel.mp4"],
   "targets": [{ "account_id": "…", "options": { "type": "reel" } }],
+  "buffer_channel_ids": ["…"],
   "schedule": "now",
   "idempotency_key": "gen-123"
 }

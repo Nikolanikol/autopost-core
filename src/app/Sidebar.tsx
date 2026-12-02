@@ -8,6 +8,7 @@ import {
   EnvelopeClosedIcon,
   ExitIcon,
   GearIcon,
+  GlobeIcon,
   HamburgerMenuIcon,
   ImageIcon,
   LayersIcon,
@@ -28,6 +29,7 @@ const GROUPS: { title: string; items: Item[] }[] = [
       { href: "/calendar", label: "Календарь", icon: <CalendarIcon /> },
       { href: "/posts/new", label: "Новый пост", icon: <PlusCircledIcon /> },
       { href: "/media", label: "Медиатека", icon: <ImageIcon /> },
+      { href: "/channels", label: "Каналы", icon: <GlobeIcon /> },
     ],
   },
   {
