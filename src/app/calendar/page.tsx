@@ -1,12 +1,11 @@
-import Link from "next/link";
-import { defaultWorkspaceId } from "@/lib/db";
+import { defaultWorkspaceId, q } from "@/lib/db";
 import { listPostsBetween } from "@/lib/posts";
 import { workspaceTz } from "@/lib/slots";
 import { dayKey, wallTime, zonedToUtc } from "@/lib/tz";
-import { AccountFilter } from "../AccountFilter";
 import { AutoRefresh } from "../AutoRefresh";
-import { Calendar, type CalDay, type CalPost } from "./Calendar";
-import { Button } from "@/components/ui";
+import { Calendar, type CalDay, type CalFilter, type CalPost } from "./Calendar";
+import { platformName } from "@/components/PlatformIcon";
+import { captionSnippet, shortChannelName, validAccount } from "@/lib/calendarView";
 import { BufferApiError, hasBufferApiKey, listBufferChannels, listBufferScheduledPosts } from "@/lib/bufferApi";
 
 export const dynamic = "force-dynamic";
@@ -18,10 +17,6 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
   const tz = await workspaceTz(ws);
   const now = wallTime(new Date(), tz);
   const sp = await searchParams;
-  const account = sp.account && sp.account.length <= 200 ? sp.account : null;
-  const directAccount = account && /^[0-9a-f-]{36}$/i.test(account) ? account : null;
-  const bufferAccount = account && !directAccount ? account : null;
-  const acc = account ? `&${new URLSearchParams({ account }).toString()}` : "";
   const m = sp.m?.match(/^(\d{4})-(\d{2})$/);
   const year = m ? +m[1] : now.year;
   const month = m ? +m[2] : now.month;
@@ -42,9 +37,10 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
   }
   const [fy, fm, fd] = days[0].key.split("-").map(Number);
   const [ly, lm, ld] = days[41].key.split("-").map(Number);
-  const [rows, hasBuffer] = await Promise.all([
-    listPostsBetween(ws, zonedToUtc(fy, fm, fd, 0, 0, tz), zonedToUtc(ly, lm, ld + 1, 0, 0, tz), directAccount),
+  const [rows, hasBuffer, directAccounts] = await Promise.all([
+    listPostsBetween(ws, zonedToUtc(fy, fm, fd, 0, 0, tz), zonedToUtc(ly, lm, ld + 1, 0, 0, tz)),
     hasBufferApiKey(ws),
+    q<{ id: string; username: string | null; platform: string }>("select id, username, platform from social_accounts where workspace_id=$1 order by username", [ws]),
   ]);
   let bufferChannels: Awaited<ReturnType<typeof listBufferChannels>>["channels"] = [];
   let bufferRows: Awaited<ReturnType<typeof listBufferScheduledPosts>> = [];
@@ -61,21 +57,25 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
 
   // Отменённые не показываем: при пересоздании поста старая версия остаётся в базе
   // на то же время и в календаре выглядела как дубль.
-  const directPosts: CalPost[] = (bufferAccount ? [] : rows).filter((p: any) => p.status !== "canceled").map((p: any) => {
+  const directPosts: CalPost[] = rows.filter((p: any) => p.status !== "canceled").map((p: any) => {
     const w = wallTime(p.scheduled_at, tz);
+    const caption: string = p.base_caption ?? "";
+    const accounts = p.targets.map((t: any) => `${platformName(t.platform)} · @${t.username}`).join(", ");
     return {
       id: p.id,
       status: p.status,
       at: p.scheduled_at.toISOString(),
       day: dayKey(p.scheduled_at, tz),
       time: `${String(w.hour).padStart(2, "0")}:${String(w.minute).padStart(2, "0")}`,
-      caption: p.base_caption?.slice(0, 80) ?? "",
-      accounts: p.targets.map((t: any) => `@${t.username}`).join(", "),
+      caption: captionSnippet(caption),
+      tooltip: `${accounts}\n${caption.slice(0, 300)}`,
+      platforms: [...new Set<string>(p.targets.map((t: any) => t.platform))],
+      sourceKeys: [...new Set<string>(p.targets.map((t: any) => t.account_id))],
     };
   });
-  const channelLabels = new Map(bufferChannels.map((channel) => [channel.id, `${channel.service} · ${channel.displayName || channel.name}`]));
-  const bufferPosts: CalPost[] = (directAccount ? [] : bufferRows)
-    .filter((p) => p.dueAt && (!bufferAccount || p.channelId === bufferAccount))
+  const channelById = new Map(bufferChannels.map((channel) => [channel.id, channel]));
+  const bufferPosts: CalPost[] = bufferRows
+    .filter((p) => p.dueAt)
     .filter((p) => {
       const key = dayKey(new Date(p.dueAt!), tz);
       return key >= days[0].key && key <= days[41].key;
@@ -83,17 +83,33 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
     .map((p) => {
       const at = new Date(p.dueAt!);
       const w = wallTime(at, tz);
+      const channel = channelById.get(p.channelId);
+      const service = channel?.service ?? p.channel.service;
+      const channelName = channel ? shortChannelName(channel) : p.channel.name;
       return {
         id: `buffer:${p.id}`,
         status: "scheduled",
         at: at.toISOString(),
         day: dayKey(at, tz),
         time: `${String(w.hour).padStart(2, "0")}:${String(w.minute).padStart(2, "0")}`,
-        caption: p.text?.slice(0, 80) ?? "",
-        accounts: channelLabels.get(p.channelId) ?? `${p.channel.service} · ${p.channel.name}`,
+        caption: captionSnippet(p.text),
+        tooltip: `${platformName(service)} · ${channelName}\n${(p.text ?? "").slice(0, 300)}`,
+        platforms: [service],
+        sourceKeys: [p.channelId],
       };
     });
   const posts = [...directPosts, ...bufferPosts].sort((a, b) => a.at.localeCompare(b.at));
+
+  const filters: CalFilter[] = [
+    ...directAccounts.map((a) => ({ id: a.id, label: `@${a.username}`, title: `${platformName(a.platform)} · @${a.username}`, platform: a.platform })),
+    ...bufferChannels.filter((channel) => !channel.isDisconnected).map((channel) => ({
+      id: channel.id,
+      label: shortChannelName(channel),
+      title: `${platformName(channel.service)} · ${channel.displayName || channel.name}`,
+      platform: channel.service,
+    })),
+  ];
+  const initialAccount = validAccount(sp.account, filters.map((f) => f.id));
 
   const prev = month === 1 ? `${year - 1}-12` : `${year}-${String(month - 1).padStart(2, "0")}`;
   const next = month === 12 ? `${year + 1}-01` : `${year}-${String(month + 1).padStart(2, "0")}`;
@@ -101,32 +117,18 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
   return (
     <>
       <AutoRefresh active={posts.some((p) => p.status === "publishing")} />
-      <div className="row" style={{ justifyContent: "space-between" }}>
-        <h1>
-          {MONTHS[month - 1]} {year}
-        </h1>
-        <div className="row" style={{ gap: 8 }}>
-          <Link href={`/calendar?m=${prev}${acc}`}><Button className="ghost">←</Button></Link>
-          <Link href={account ? `/calendar?account=${account}` : "/calendar"}><Button className="ghost">Сегодня</Button></Link>
-          <Link href={`/calendar?m=${next}${acc}`}><Button className="ghost">→</Button></Link>
-          <Link href="/posts/new"><Button>+ Пост</Button></Link>
-        </div>
-      </div>
-      <AccountFilter
-        workspaceId={ws}
-        base="/calendar"
-        active={account}
-        params={sp.m ? { m: sp.m } : {}}
-        extra={bufferChannels.filter((channel) => !channel.isDisconnected).map((channel) => ({
-          id: channel.id,
-          label: `${channel.service} · ${channel.displayName || channel.name}`,
-        }))}
-      />
       {bufferError && <div className="alert bad">Календарь Buffer не обновлён: {bufferError}</div>}
-      <p className="muted small">
-        Часовой пояс: {tz}. Здесь вместе показаны внутренняя очередь и запланированные публикации Buffer. Их можно перетаскивать на другой день.
-      </p>
-      <Calendar days={days} posts={posts} tz={tz} />
+      <Calendar
+        days={days}
+        posts={posts}
+        tz={tz}
+        filters={filters}
+        initialAccount={initialAccount}
+        title={`${MONTHS[month - 1]} ${year}`}
+        note={`Часовой пояс: ${tz}. Здесь вместе показаны внутренняя очередь и запланированные публикации Buffer. Их можно перетаскивать на другой день.`}
+        prev={prev}
+        next={next}
+      />
     </>
   );
 }

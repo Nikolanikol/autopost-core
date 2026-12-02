@@ -52,6 +52,9 @@ code.secret { display: block; padding: 10px; background: var(--chip); border-rad
 .cal-post { font-size: 12px; padding: 3px 6px; border-radius: 6px; background: var(--chip); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-left: 3px solid currentColor; }
 .cal-post[draggable=true] { cursor: grab; }
 .cal-post.s-scheduled { color: var(--accent); }
+.cal-post { display: flex; align-items: center; gap: 4px; }
+.cal-post .cal-icons { display: inline-flex; gap: 2px; flex: none; }
+.cal-post .cal-acc { overflow: hidden; text-overflow: ellipsis; min-width: 0; color: var(--text); opacity: .8; }
 .cal-post b { color: var(--text); font-weight: 600; }
 @media (max-width: 640px) { .cal-day { min-height: 72px; padding: 3px; } .cal-post { font-size: 10px; padding: 2px 3px; } .cal-acc { display: none; } }
 
@@ -81,6 +84,7 @@ code.secret { display: block; padding: 10px; background: var(--chip); border-rad
 
 /* Аналитика */
 .pill { padding: 3px 12px; border-radius: 999px; background: var(--chip); color: var(--muted); font-size: 13px; white-space: nowrap; }
+.pill { display: inline-flex; align-items: center; gap: 6px; border: 0; cursor: pointer; font-family: inherit; }
 .pill:hover { color: var(--text); }
 .pill.on { background: var(--accent); color: #fff; }
 .kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }

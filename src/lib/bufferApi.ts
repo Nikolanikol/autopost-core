@@ -1,8 +1,13 @@
 import { decrypt } from "./crypto";
 import { one } from "./db";
+import { TtlCache } from "./ttlCache";
 import { buildAssetsLiteral, buildMetadataLiteral, type BufferMetadata } from "./bufferRules";
 
 const BUFFER_API_URL = "https://api.buffer.com";
+
+/** Кэш чтения на 60 с: экономит лимиты Buffer Free (150 запросов / 15 мин) и ускоряет календарь. Записи сбрасывают кэш рабочего пространства. */
+const readCache = new TtlCache<any>(60_000);
+const invalidateBufferCache = (workspaceId: string) => readCache.invalidate(`${workspaceId}:`);
 
 export type BufferService = string;
 
@@ -72,7 +77,13 @@ async function graphQL<T>(workspaceId: string, query: string, keyOverride?: stri
   return payload.data;
 }
 
-export async function listBufferChannels(workspaceId: string, keyOverride?: string): Promise<{ organizations: BufferOrganization[]; channels: BufferChannel[] }> {
+export function listBufferChannels(workspaceId: string, keyOverride?: string): Promise<{ organizations: BufferOrganization[]; channels: BufferChannel[] }> {
+  // С чужим ключом (проверка при подключении) кэш не используем.
+  if (keyOverride) return fetchBufferChannels(workspaceId, keyOverride);
+  return readCache.get(`${workspaceId}:channels`, () => fetchBufferChannels(workspaceId));
+}
+
+async function fetchBufferChannels(workspaceId: string, keyOverride?: string): Promise<{ organizations: BufferOrganization[]; channels: BufferChannel[] }> {
   const orgData = await graphQL<{ account: { organizations: BufferOrganization[] } }>(workspaceId, `
     query ListBufferOrganizations {
       account { organizations { id name } }
@@ -163,6 +174,7 @@ export async function createBufferPost(workspaceId: string, input: {
   if (data.createPost.__typename !== "PostActionSuccess") {
     throw new BufferApiError(data.createPost.message || "Buffer не принял публикацию", 422);
   }
+  invalidateBufferCache(workspaceId);
   return data.createPost.post;
 }
 
@@ -210,6 +222,10 @@ export type BufferScheduledPost = {
 /** Запланированные Buffer-публикации — источник событий Buffer в общем календаре. */
 export async function listBufferScheduledPosts(workspaceId: string, channelIds: string[]): Promise<BufferScheduledPost[]> {
   if (channelIds.length === 0) return [];
+  return readCache.get(`${workspaceId}:posts:${[...channelIds].sort().join(",")}`, () => fetchBufferScheduledPosts(workspaceId, channelIds));
+}
+
+async function fetchBufferScheduledPosts(workspaceId: string, channelIds: string[]): Promise<BufferScheduledPost[]> {
   const { organizations } = await listBufferChannels(workspaceId);
   const results = await Promise.all(organizations.map(async (organization) => {
     const ids = channelIds.map(graphQLString).join(", ");
@@ -253,6 +269,7 @@ export async function rescheduleBufferPost(workspaceId: string, postId: string, 
   if (data.editPost.__typename !== "PostActionSuccess") {
     throw new BufferApiError(data.editPost.message || "Buffer не перенёс публикацию", 422);
   }
+  invalidateBufferCache(workspaceId);
   return data.editPost.post;
 }
 
@@ -273,5 +290,6 @@ export async function deleteBufferPost(workspaceId: string, postId: string) {
   if (data.deletePost.__typename !== "DeletePostSuccess") {
     throw new BufferApiError(data.deletePost.message || "Buffer не удалил публикацию", 422);
   }
+  invalidateBufferCache(workspaceId);
   return data.deletePost.id;
 }

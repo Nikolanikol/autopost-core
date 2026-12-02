@@ -174,7 +174,7 @@ export async function reschedulePost(postId: string, at: Date) {
 export async function listPostsBetween(workspaceId: string, from: Date, to: Date, accountId?: string | null) {
   return q(
     `select p.id, p.status, p.scheduled_at, p.base_caption,
-            json_agg(json_build_object('platform', a.platform, 'username', a.username, 'status', t.status)) as targets
+            json_agg(json_build_object('account_id', a.id, 'platform', a.platform, 'username', a.username, 'status', t.status)) as targets
        from posts p join post_targets t on t.post_id = p.id join social_accounts a on a.id = t.account_id
       where p.workspace_id=$1 and p.scheduled_at >= $2 and p.scheduled_at < $3
         and ($4::uuid is null or exists (select 1 from post_targets f where f.post_id = p.id and f.account_id = $4))

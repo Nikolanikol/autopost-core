@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { q } from "@/lib/db";
+import { PlatformIcon, platformName } from "@/components/PlatformIcon";
 
 /** Переключатель «Все аккаунты / @аккаунт» для очереди и календаря. Не показывается, если аккаунт один. */
 export async function AccountFilter({
@@ -13,10 +14,10 @@ export async function AccountFilter({
   base: string;
   active?: string | null;
   params?: Record<string, string>;
-  extra?: { id: string; label: string }[];
+  extra?: { id: string; label: string; platform?: string; title?: string }[];
 }) {
-  const accounts = await q<{ id: string; username: string | null }>(
-    "select id, username from social_accounts where workspace_id=$1 order by username",
+  const accounts = await q<{ id: string; username: string | null; platform: string }>(
+    "select id, username, platform from social_accounts where workspace_id=$1 order by username",
     [workspaceId]
   );
   if (accounts.length + extra.length < 2) return null;
@@ -29,10 +30,14 @@ export async function AccountFilter({
     <div className="row" style={{ gap: 8, margin: "4px 0 12px" }}>
       <Link href={href()} className={`pill ${!active ? "on" : ""}`}>Все аккаунты</Link>
       {accounts.map((a) => (
-        <Link key={a.id} href={href(a.id)} className={`pill ${active === a.id ? "on" : ""}`}>@{a.username}</Link>
+        <Link key={a.id} href={href(a.id)} className={`pill ${active === a.id ? "on" : ""}`} title={`${platformName(a.platform)} · @${a.username}`}>
+          <PlatformIcon platform={a.platform} /> @{a.username}
+        </Link>
       ))}
       {extra.map((a) => (
-        <Link key={a.id} href={href(a.id)} className={`pill ${active === a.id ? "on" : ""}`}>{a.label}</Link>
+        <Link key={a.id} href={href(a.id)} className={`pill ${active === a.id ? "on" : ""}`} title={a.title ?? a.label}>
+          {a.platform && <PlatformIcon platform={a.platform} />} {a.label}
+        </Link>
       ))}
     </div>
   );
