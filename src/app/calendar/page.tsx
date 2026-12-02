@@ -98,7 +98,28 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
         sourceKeys: [p.channelId],
       };
     });
-  const posts = [...directPosts, ...bufferPosts].sort((a, b) => a.at.localeCompare(b.at));
+  // Отложенные посты Buffer (ждут места в очереди канала): отправленные уже приходят из Buffer, поэтому берём только pending.
+  const pendingRows = await q<{ id: string; channel_id: string; service: string; text: string; due_at: Date }>(
+    "select id, channel_id, service, text, due_at from buffer_posts where workspace_id=$1 and status='pending' and due_at >= $2 and due_at < $3 order by due_at",
+    [ws, zonedToUtc(fy, fm, fd, 0, 0, tz), zonedToUtc(ly, lm, ld + 1, 0, 0, tz)]
+  );
+  const pendingPosts: CalPost[] = pendingRows.map((p) => {
+    const w = wallTime(p.due_at, tz);
+    const channel = channelById.get(p.channel_id);
+    const channelName = channel ? shortChannelName(channel) : p.channel_id;
+    return {
+      id: `pending:${p.id}`,
+      status: "pending",
+      at: p.due_at.toISOString(),
+      day: dayKey(p.due_at, tz),
+      time: `${String(w.hour).padStart(2, "0")}:${String(w.minute).padStart(2, "0")}`,
+      caption: captionSnippet(p.text),
+      tooltip: `ждёт места в очереди Buffer\n${platformName(p.service)} · ${channelName}\n${(p.text ?? "").slice(0, 300)}`,
+      platforms: [p.service],
+      sourceKeys: [p.channel_id],
+    };
+  });
+  const posts = [...directPosts, ...bufferPosts, ...pendingPosts].sort((a, b) => a.at.localeCompare(b.at));
 
   const filters: CalFilter[] = [
     ...directAccounts.map((a) => ({ id: a.id, label: `@${a.username}`, title: `${platformName(a.platform)} · @${a.username}`, platform: a.platform })),
@@ -125,7 +146,7 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
         filters={filters}
         initialAccount={initialAccount}
         title={`${MONTHS[month - 1]} ${year}`}
-        note={`Часовой пояс: ${tz}. Здесь вместе показаны внутренняя очередь и запланированные публикации Buffer. Их можно перетаскивать на другой день.`}
+        note={`Часовой пояс: ${tz}. Здесь вместе показаны внутренняя очередь и запланированные публикации Buffer. Их можно перетаскивать на другой день. Пунктирные посты ждут места в очереди Buffer и уйдут автоматически (перетаскивать их нельзя).`}
         prev={prev}
         next={next}
       />

@@ -9,6 +9,7 @@ import { tiktokAccessToken } from "@/lib/tiktokAuth";
 import { collectMetrics } from "@/lib/metrics";
 import { syncComments } from "@/lib/comments";
 import { syncMessages } from "@/lib/messages";
+import { topUpBufferQueues } from "@/lib/bufferQueue";
 import { publisherFor, PlatformError, type MediaItem, type PublishContext } from "@/publishers";
 
 const POLL_INTERVAL_S = 10;
@@ -241,11 +242,30 @@ const runMessages = async () => {
 setTimeout(runMessages, 120_000);
 const messagesTimer = setInterval(runMessages, MESSAGES_INTERVAL_MIN * 60_000);
 
+// Отложенная очередь Buffer: досылаем посты, когда в очереди канала освобождается место (по умолчанию каждые 5 минут).
+const BUFFER_QUEUE_INTERVAL_MIN = Number(process.env.BUFFER_QUEUE_INTERVAL_MIN) || 5;
+let bufferQueueRunning = false;
+const runBufferQueue = async () => {
+  if (bufferQueueRunning) return;
+  bufferQueueRunning = true;
+  try {
+    const r = await topUpBufferQueues();
+    if (r.sent || r.expired || r.failed) console.log(`📤 Buffer: отправлено ${r.sent}, просрочено ${r.expired}, с ошибкой ${r.failed}, ждут ${r.waiting}`);
+  } catch (e) {
+    console.error("📤 очередь Buffer упала:", (e as Error).message);
+  } finally {
+    bufferQueueRunning = false;
+  }
+};
+setTimeout(runBufferQueue, 150_000);
+const bufferQueueTimer = setInterval(runBufferQueue, BUFFER_QUEUE_INTERVAL_MIN * 60_000);
+
 const shutdown = async () => {
   console.log("останавливаюсь…");
   clearInterval(metricsTimer);
   clearInterval(commentsTimer);
   clearInterval(messagesTimer);
+  clearInterval(bufferQueueTimer);
   await boss.stop({ graceful: true, timeout: 30_000 });
   await pool.end();
   process.exit(0);

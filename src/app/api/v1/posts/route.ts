@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { handler, HttpError, requireApiKey } from "@/lib/apiAuth";
 import { createPost, listPosts } from "@/lib/posts";
-import { BufferApiError, createBufferPostsForChannels, listBufferChannels, type BufferPostAsset } from "@/lib/bufferApi";
+import { BufferApiError, listBufferChannels, type BufferPostAsset } from "@/lib/bufferApi";
+import { scheduleBufferPostsForChannels } from "@/lib/bufferQueue";
 import { prepareBufferAssets } from "@/lib/bufferMedia";
 import { z } from "zod";
 
@@ -23,7 +24,8 @@ export const POST = handler(async (req: Request) => {
   }
 
   const schedule = ScheduleSchema.parse(body.schedule ?? "now");
-  let buffer: Awaited<ReturnType<typeof createBufferPostsForChannels>> = [];
+  let buffer: Awaited<ReturnType<typeof scheduleBufferPostsForChannels>> = [];
+  let channels: Awaited<ReturnType<typeof listBufferChannels>>["channels"] = [];
   let assets: BufferPostAsset[] = [];
   if (bufferChannelIds.length) {
     const mediaIds: string[] = Array.isArray(body.media_ids) ? body.media_ids.filter((id: unknown): id is string => typeof id === "string") : [];
@@ -31,7 +33,6 @@ export const POST = handler(async (req: Request) => {
     if (mediaIds.length === 0 && mediaUrls.length === 0) throw new Error("Для Buffer укажите media_ids или media_urls");
     assets = await prepareBufferAssets(ws, mediaIds, mediaUrls);
     // До создания любого поста убеждаемся, что ключ Buffer действителен и выбранные каналы существуют.
-    let channels: Awaited<ReturnType<typeof listBufferChannels>>["channels"];
     try {
       ({ channels } = await listBufferChannels(ws));
     } catch (error) {
@@ -47,11 +48,15 @@ export const POST = handler(async (req: Request) => {
     const bufferSchedule = schedule === "next_slot" ? "queue" as const
       : schedule === "now" ? "now" as const
       : { at: new Date(String(schedule)).toISOString() };
-    buffer = await createBufferPostsForChannels(ws, {
+    // С ISO-временем пост, не поместившийся в очередь канала, откладывается (status "pending") и досылается воркером.
+    buffer = await scheduleBufferPostsForChannels(ws, {
+      channels,
       channelIds: bufferChannelIds,
       text: String(body.caption ?? ""),
       assets,
       schedule: bufferSchedule,
+      sourcePostId: (direct?.post as any)?.id ?? null,
+      idempotencyKey: typeof body.idempotency_key === "string" ? body.idempotency_key : null,
     });
   } else if (bufferChannelIds.length && direct?.post) {
     buffer = bufferChannelIds.map((channel_id) => ({

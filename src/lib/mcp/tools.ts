@@ -7,8 +7,10 @@ import { listAccounts } from "@/lib/accounts";
 import { syncAccountAnalytics } from "@/lib/analytics";
 import { accountSummary, audience, dailySeries, onlineHours, topMedia } from "@/lib/analyticsQueries";
 import { ignoreComment, listComments, perform, syncComments } from "@/lib/comments";
-import { BufferApiError, createBufferPost, listBufferChannels, listBufferScheduledPosts, type BufferChannel, type BufferPostSchedule } from "@/lib/bufferApi";
+import { BufferApiError, listBufferChannels, listBufferScheduledPosts, type BufferChannel, type BufferPostSchedule } from "@/lib/bufferApi";
 import { prepareBufferAssets } from "@/lib/bufferMedia";
+import { scheduleBufferPost } from "@/lib/bufferQueue";
+import { bufferRowKey, PENDING_NOTE, queueLimit } from "@/lib/bufferQueueRules";
 import { matchBufferChannels, planBufferChannel, type ChannelPlan } from "@/lib/bufferRules";
 import { one, q } from "@/lib/db";
 import { ignoreConversation, replyToConversation, replyWindow, syncMessages } from "@/lib/messages";
@@ -93,7 +95,7 @@ const INSTRUCTIONS = `Сервис автопостинга и аналитик�
 5. Аналитика берётся из базы (обновляется раз в 3 часа); analytics_refresh запрашивай только если нужны свежие цифры.
 6. Не делай выводов по нулям: у новых аккаунтов (<100 подписчиков) Instagram не отдаёт часть метрик.
 7. Ошибки инструментов возвращаются текстом — прочти причину и исправь запрос, а не повторяй его вслепую.
-8. Площадки: Instagram публикуется напрямую (accounts), Threads, YouTube и TikTok — через каналы Buffer (buffer_channels; список — list_buffer_channels). У Threads отдельный короткий текст threads_text (лимит 500 байт UTF-8, кириллица занимает 2 байта на букву), у YouTube свой заголовок youtube_title (до 100 знаков), YouTube и TikTok требуют видео. В Buffer Free до 10 запланированных постов в очереди канала — смотри list_buffer_queue. Комментарии и сообщения Threads, YouTube и TikTok через API недоступны (только Instagram). Повтор Buffer-only вызова создаёт дубль.`;
+8. Площадки: Instagram публикуется напрямую (accounts), Threads, YouTube и TikTok — через каналы Buffer (buffer_channels; список — list_buffer_channels). У Threads отдельный короткий текст threads_text (лимит 500 байт UTF-8, кириллица занимает 2 байта на букву), у YouTube свой заголовок youtube_title (до 100 знаков), YouTube и TikTok требуют видео. В Buffer Free до 10 запланированных постов в очереди канала — смотри list_buffer_queue. Если места нет, create_post с ISO-временем не падает: пост получает статус pending и хранится в ядре, воркер досылает его в Buffer по мере освобождения места (просроченные становятся ошибкой); отменить — cancel_buffer_pending. Для дубля поста Instagram передай source_post_id. Комментарии и сообщения Threads, YouTube и TikTok через API недоступны (только Instagram). idempotency_key защищает и Buffer-only вызовы (повтор вернёт уже созданные записи).`;
 
 export function buildServer(ctx: ApiKeyContext) {
   const server = new McpServer({ name: "autopost-core", version: "1.0.0" }, { instructions: INSTRUCTIONS });
@@ -350,14 +352,20 @@ export function buildServer(ctx: ApiKeyContext) {
         if (e instanceof BufferApiError) throw new ToolError(`Buffer: ${e.message}`);
         throw e;
       }
-      const FREE_LIMIT = 10;
+      const FREE_LIMIT = queueLimit();
+      const pending = await q<{ id: string; channel_id: string; service: string; text: string; due_at: Date; source_post_id: string | null }>(
+        "select id, channel_id, service, text, due_at, source_post_id from buffer_posts where workspace_id=$1 and status='pending' and channel_id = any($2) order by due_at",
+        [brand.id, selected.map((c) => c.id)]
+      );
       return {
+        pending_total: pending.length,
+        pending_note: pending.length ? "pending — ждут места в очереди Buffer, воркер отправит автоматически; отмена — cancel_buffer_pending" : undefined,
         brand: brand.name,
         timezone: brand.timezone,
         free_plan_limit_per_channel: FREE_LIMIT,
         per_channel: selected.map((c) => {
           const n = posts.filter((p) => p.channelId === c.id).length;
-          return { id: c.id, service: c.service, name: c.name, paused: c.isQueuePaused, scheduled: n, free_slots_left: Math.max(0, FREE_LIMIT - n) };
+          return { id: c.id, service: c.service, name: c.name, paused: c.isQueuePaused, scheduled: n, free_slots_left: Math.max(0, FREE_LIMIT - n), pending: pending.filter((x) => x.channel_id === c.id).length };
         }),
         note: posts.length >= 100 ? "Показаны первые 100 постов организации; счётчики могут быть занижены" : undefined,
         posts: posts.map((p) => ({
@@ -368,7 +376,37 @@ export function buildServer(ctx: ApiKeyContext) {
           due_at: when(p.dueAt, brand.timezone),
           text: (p.text ?? "").slice(0, 80),
         })),
+        pending: pending.map((x) => ({
+          id: x.id,
+          channel: selected.find((c) => c.id === x.channel_id)?.name ?? x.channel_id,
+          service: x.service,
+          status: "pending",
+          due_at: when(x.due_at, brand.timezone),
+          text: (x.text ?? "").slice(0, 80),
+          source_post_id: x.source_post_id,
+        })),
       };
+    }
+  );
+
+  tool(
+    "cancel_buffer_pending",
+    "Отменить отложенные (pending) посты Buffer, которые ещё не отправлены: по id записи (из list_buffer_queue) или по source_post_id (все отложенные дубли поста Instagram). Уже отправленные в Buffer не трогает.",
+    {
+      brand: brandArg,
+      id: z.string().uuid().optional().describe("id отложенной записи из list_buffer_queue.pending"),
+      source_post_id: z.string().uuid().optional().describe("id поста Instagram: отменяются все его pending-дубли"),
+    },
+    { destructive: true, idempotent: true },
+    async ({ brand: b, id, source_post_id }) => {
+      const brand = await pickBrand(ctx, b);
+      if (!id && !source_post_id) throw new ToolError("Укажите id или source_post_id");
+      const rows = await q<{ id: string; channel_id: string; service: string }>(
+        `update buffer_posts set status='canceled' where workspace_id=$1 and status='pending' and ($2::uuid is null or id=$2) and ($3::uuid is null or source_post_id=$3)
+         returning id, channel_id, service`,
+        [brand.id, id ?? null, source_post_id ?? null]
+      );
+      return { canceled: rows.length, ids: rows.map((r) => r.id), note: rows.length ? undefined : "Отложенных (pending) записей не найдено: они уже отправлены, отменены или id неверен" };
     }
   );
 
@@ -395,7 +433,8 @@ export function buildServer(ctx: ApiKeyContext) {
       first_comment: z.string().max(2200).optional().describe("Instagram: первый комментарий, аккаунт оставит его сразу после публикации"),
       ai_generated: z.boolean().optional().describe("Метка «создано ИИ»: Instagram AI info, в Buffer — isAiGenerated для YouTube/TikTok. Если не задан, не передаётся"),
       schedule: z.string().describe("'next_slot' (рекомендуется; в Buffer — собственная очередь канала), 'now' или ISO-время со смещением, напр. 2026-12-01T10:00:00+03:00"),
-      idempotency_key: z.string().max(200).optional().describe("Повтор с тем же ключом не создаст дубль (работает, если есть Instagram-цель)"),
+      idempotency_key: z.string().max(200).optional().describe("Повтор с тем же ключом не создаст дубль (и для Instagram, и для Buffer-only; для Buffer ключ строки = ключ:id канала)"),
+      source_post_id: z.string().uuid().optional().describe("id поста Instagram, дублем которого является Buffer-пост (связь для отмены и календаря). Если в том же вызове есть accounts, связь ставится автоматически"),
       dry_run: z.boolean().default(false),
     },
     { external: true },
@@ -441,8 +480,10 @@ export function buildServer(ctx: ApiKeyContext) {
       const scheduleWarnings: string[] = [];
       if (bufferChannels.length && a.schedule === "next_slot")
         scheduleWarnings.push("next_slot для Buffer = addToQueue: пост встанет в собственную очередь канала Buffer, его время может отличаться от слота Instagram");
-      if (bufferChannels.length && accs.length === 0)
-        scheduleWarnings.push("Только Buffer: idempotency_key не защищает от дубля, повторный вызов создаст новые посты в Buffer");
+      if (bufferChannels.length && accs.length === 0 && !a.idempotency_key)
+        scheduleWarnings.push("Только Buffer без idempotency_key: повторный вызов создаст новые посты в Buffer");
+      if (bufferChannels.length && typeof bufferSchedule === "object")
+        scheduleWarnings.push(`Если в очереди канала Buffer нет места (лимит ${queueLimit()}), пост получит статус pending и будет отправлен воркером позже`);
       const bufferTime = () =>
         a.schedule === "next_slot" ? "очередь Buffer (время назначит Buffer)" : when(a.schedule === "now" ? new Date() : new Date(a.schedule), brand.timezone);
 
@@ -503,6 +544,10 @@ export function buildServer(ctx: ApiKeyContext) {
       if (blocked.length)
         throw new ToolError(`Пост не создан: ${blocked.map((p) => `${p.channel.service} «${p.channel.name}»: ${p.errors.join("; ")}`).join(" | ")}`);
 
+      if (a.source_post_id) {
+        const src: any = await getPost(a.source_post_id);
+        if (!src || src.workspace_id !== brand.id) throw new ToolError("source_post_id: пост не найден в этом бренде");
+      }
       let direct: Awaited<ReturnType<typeof createPost>> | null = null;
       if (accs.length) {
         direct = await createPost(
@@ -527,8 +572,17 @@ export function buildServer(ctx: ApiKeyContext) {
           const base = { channel_id: p.channel.id, service: p.channel.service, channel: p.channel.name, warnings: p.warnings };
           if (p.errors.length) return { ...base, ok: false, error: p.errors.join("; ") };
           try {
-            const post = await createBufferPost(brand.id, { channelId: p.channel.id, text: p.text, assets: p.assets, schedule: bufferSchedule, metadata: p.metadata });
-            return { ...base, ok: true, buffer_post_id: post.id, status: post.status, due_at: when(post.dueAt, brand.timezone) ?? bufferTime() };
+            const r = await scheduleBufferPost(brand.id, {
+              channel: p.channel, text: p.text, assets: p.assets, schedule: bufferSchedule, metadata: p.metadata,
+              sourcePostId: a.source_post_id ?? (direct?.post as any)?.id ?? null,
+              idempotencyKey: bufferRowKey(a.idempotency_key, p.channel.id),
+            });
+            const due = r.status === "sent" && typeof bufferSchedule !== "object" ? bufferTime() : when(r.row.due_at, brand.timezone);
+            return {
+              ...base, ok: r.status !== "failed" && r.status !== "canceled", status: r.status, row_id: r.row.id, buffer_post_id: r.row.buffer_post_id, due_at: due,
+              ...(r.status === "pending" ? { note: PENDING_NOTE } : {}),
+              ...(r.reused ? { reused: true, note: "Запись с этим idempotency_key уже есть, повторно не создавалась" } : {}),
+            };
           } catch (e) {
             return { ...base, ok: false, error: (e as Error).message };
           }
