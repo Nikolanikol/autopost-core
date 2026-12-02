@@ -1,5 +1,6 @@
 // Комментарии Instagram: приём (вебхук и опрос), правила, ответы, скрытие, личные сообщения.
 // Автоответ срабатывает ТОЛЬКО по правилу с галочкой auto и только один раз — при первом появлении комментария.
+import { answeredAfter, threadAwaits, withMention, type OurThreadReply } from "./commentThreads";
 import { decrypt } from "./crypto";
 import { one, q } from "./db";
 import { publisherFor } from "@/publishers";
@@ -43,6 +44,60 @@ async function accountCtx(accountId: string): Promise<AccountCtx> {
 
 const norm = (s: string) => s.toLowerCase().replace(/ё/g, "е");
 
+/** Комментарий написан самим аккаунтом (например, наш ответ, отправленный с телефона). */
+function isOwn(acc: Pick<AccountCtx, "username" | "external_id">, c: { username?: string | null; from_id?: string | null }) {
+  return Boolean(
+    (c.username && acc.username && c.username.toLowerCase() === acc.username.toLowerCase()) || (c.from_id && c.from_id === acc.external_id)
+  );
+}
+
+/** Наши сообщения в ветке комментария `parentExternalId`: свои комментарии (включая сам родитель, если он наш) и ответы через сервис. */
+async function ourThreadReplies(acc: AccountCtx, parentExternalId: string): Promise<OurThreadReply[]> {
+  const rows = await q<{ at: Date; targeted: boolean }>(
+    `with t as (
+       select external_id, username, from_id, commented_at, replied_at, reply_external_id
+         from ig_comments where account_id=$1 and (external_id=$2 or parent_id=$2)
+     )
+     select commented_at as at,
+            (external_id = $2 or external_id in (select reply_external_id from t where reply_external_id is not null)) as targeted
+       from t where commented_at is not null and (lower(username) = lower($3) or from_id = $4)
+     union all
+     select replied_at, true from t where replied_at is not null`,
+    [acc.id, parentExternalId, acc.username, acc.external_id]
+  );
+  return rows.map((r) => ({ at: new Date(r.at), targeted: Boolean(r.targeted) }));
+}
+
+/**
+ * Пересчитать статусы ответов в ветке после опроса (когда известны все наши ответы в ней):
+ * - «ignored» → «new», если ответ пришёл после нашего и мы на него не ответили (кроме пропущенных вручную);
+ * - «new» → «replied», если после него мы ответили в ветке с телефона или напрямую через API.
+ */
+async function reconcileThread(acc: AccountCtx, parentExternalId: string): Promise<{ opened: number; closed: number }> {
+  const ours = await ourThreadReplies(acc, parentExternalId);
+  if (!ours.length) return { opened: 0, closed: 0 };
+  const rows = await q<{ id: string; status: string; username: string | null; from_id: string | null; commented_at: Date; manual: boolean }>(
+    `select c.id, c.status, c.username, c.from_id, c.commented_at,
+            exists (select 1 from comment_log l where l.comment_id=c.id and l.action='ignore') as manual
+       from ig_comments c
+      where c.account_id=$1 and c.parent_id=$2 and c.status in ('new','ignored') and c.commented_at is not null`,
+    [acc.id, parentExternalId]
+  );
+  const open: string[] = [];
+  const close: string[] = [];
+  for (const r of rows) {
+    if (isOwn(acc, r)) continue;
+    const at = new Date(r.commented_at);
+    if (r.status === "new" && answeredAfter(at, ours)) close.push(r.id);
+    else if (r.status === "ignored" && !r.manual && threadAwaits(at, ours)) open.push(r.id);
+  }
+  const move = (ids: string[], from: string, to: string) =>
+    ids.length ? q("update ig_comments set status=$3, updated_at=now() where id = any($1::uuid[]) and status=$2", [ids, from, to]) : null;
+  await move(open, "ignored", "new");
+  await move(close, "new", "replied");
+  return { opened: open.length, closed: close.length };
+}
+
 /** Подстановки в шаблонах: {username} → @автор. */
 export function render(tpl: string | null | undefined, c: { username?: string | null }) {
   return (tpl ?? "").replace(/\{username\}/gi, c.username ? `@${c.username}` : "").replace(/\s+/g, " ").trim();
@@ -71,10 +126,13 @@ export async function ingestComment(
   acc: AccountCtx,
   c: { external_id: string; media_id?: string | null; media_permalink?: string | null; parent_id?: string | null; username?: string | null; from_id?: string | null; text: string; commented_at?: string | null; hidden?: boolean; already_replied?: boolean },
   source: "webhook" | "poll" | "test"
-): Promise<{ id: string; created: boolean } | null> {
-  const own =
-    (c.username && acc.username && c.username.toLowerCase() === acc.username.toLowerCase()) || (c.from_id && c.from_id === acc.external_id);
-  const status = own || c.parent_id ? "ignored" : c.already_replied ? "replied" : "new"; // свои комментарии и ответы в ветках не обрабатываем
+): Promise<{ id: string; created: boolean; status: string } | null> {
+  // Свои комментарии не обрабатываем. Ответ в ветке ждёт нас, только если человек продолжает разговор после нашего ответа.
+  const status = isOwn(acc, c)
+    ? "ignored"
+    : c.parent_id
+      ? threadAwaits(c.commented_at ? new Date(c.commented_at) : new Date(), await ourThreadReplies(acc, c.parent_id)) ? "new" : "ignored"
+      : c.already_replied ? "replied" : "new";
   const row = await one<{ id: string }>(
     `insert into ig_comments (account_id, external_id, media_id, media_permalink, parent_id, username, from_id, text, commented_at, status, hidden, source)
      values ($1,$2,$3,$4,$5,$6,$7,$8,coalesce($9::timestamptz, now()),$10,$11,$12)
@@ -83,7 +141,8 @@ export async function ingestComment(
      c.text, c.commented_at ?? null, status, Boolean(c.hidden), source]
   );
   if (!row) return null; // уже был — повторно не обрабатываем (вебхуки могут приходить дважды)
-  if (status !== "new") return { id: row.id, created: true };
+  // Правила (и автоответ) — только для комментариев верхнего уровня: в ветке человек отвечает на наш ответ, ему нужен живой ответ.
+  if (status !== "new" || c.parent_id) return { id: row.id, created: true, status };
 
   const rule = await findRule(acc.workspace_id, acc.id, c.text);
   if (rule) {
@@ -93,7 +152,7 @@ export async function ingestComment(
     ]);
     if (rule.auto && source !== "test") await autoRun(acc, row.id, rule);
   }
-  return { id: row.id, created: true };
+  return { id: row.id, created: true, status };
 }
 
 /** Автоответ с защитой: лимит в час и не более одного ответа одному автору под одним постом за сутки. */
@@ -136,7 +195,7 @@ export async function perform(
   commentId: string,
   what: { reply?: string; dm?: string; hide?: boolean; unhide?: boolean },
   auto = false
-): Promise<{ ok: boolean; errors: string[] }> {
+): Promise<{ ok: boolean; errors: string[]; reply_text?: string }> {
   const c = await one<any>("select * from ig_comments where id=$1", [commentId]);
   if (!c) throw new Error("Комментарий не найден");
   const acc = await accountCtx(c.account_id);
@@ -158,14 +217,18 @@ export async function perform(
       await log(commentId, "hide", false, { error: (e as Error).message }, auto);
     }
   }
+  let replyText: string | undefined;
   if (what.reply?.trim()) {
+    // Ответ в ветке: ответить на ответ Instagram не даёт — пишем в ветку родителя и упоминаем автора.
+    const text = c.parent_id ? withMention(what.reply, c.username) : what.reply.trim();
     try {
-      const r = await pub.replyToComment!(c.external_id, what.reply.trim(), acc.token);
-      set("reply_text", what.reply.trim());
+      const r = await pub.replyToComment!(c.parent_id ?? c.external_id, text, acc.token);
+      set("reply_text", text);
       set("reply_external_id", r.id);
       sets.push("replied_at=now()");
       status = "replied";
-      await log(commentId, "reply", true, { id: r.id, text: what.reply.trim() }, auto);
+      replyText = text;
+      await log(commentId, "reply", true, { id: r.id, text, ...(c.parent_id ? { thread_parent: c.parent_id } : {}) }, auto);
     } catch (e) {
       errors.push(`ответ: ${(e as Error).message}`);
       await log(commentId, "reply", false, { error: (e as Error).message }, auto);
@@ -187,7 +250,7 @@ export async function perform(
   set("last_error", errors.length ? errors.join(" · ") : null);
   if (auto && !errors.length) sets.push("auto_acted=true");
   await q(`update ig_comments set ${sets.join(", ")}, updated_at=now() where id=$1`, vals);
-  return { ok: errors.length === 0, errors };
+  return { ok: errors.length === 0, errors, reply_text: replyText };
 }
 
 export async function ignoreComment(commentId: string) {
@@ -218,11 +281,11 @@ export async function ingestWebhookComment(igUserId: string, value: any) {
 export async function syncComments(accountId: string) {
   const acc = await accountCtx(accountId);
   const pub = publisherFor(acc.platform);
-  if (!pub.listRecentComments) return { added: 0, marked: 0 };
+  if (!pub.listRecentComments) return { added: 0, marked: 0, thread_new: 0 };
   const list = await pub.listRecentComments(acc.external_id, acc.token, { maxMedia: 30, sinceDays: 14 });
-  let added = 0, marked = 0;
+  let added = 0, marked = 0, threadNew = 0;
   for (const c of list) {
-    const ours = c.replies.some((r) => r.username && acc.username && r.username.toLowerCase() === acc.username.toLowerCase());
+    const ours = c.replies.some((r) => isOwn(acc, r));
     const r = await ingestComment(
       acc,
       { external_id: c.external_id, media_id: c.media_id, media_permalink: c.media_permalink, username: c.username, text: c.text, commented_at: c.timestamp, hidden: c.hidden, already_replied: ours },
@@ -238,6 +301,105 @@ export async function syncComments(accountId: string) {
     await q("update ig_comments set media_permalink=coalesce(media_permalink,$3), hidden=$4 where account_id=$1 and external_id=$2", [
       acc.id, c.external_id, c.media_permalink, c.hidden,
     ]);
+    if (!c.replies.length) continue;
+
+    // Ответы в ветке. Сначала наши (чтобы статус чужих считался уже с ними), дальше по времени; известные не трогаем.
+    const known = new Set(
+      (await q<{ external_id: string }>("select external_id from ig_comments where account_id=$1 and external_id = any($2::text[])", [
+        acc.id, c.replies.map((x) => x.id),
+      ])).map((r) => r.external_id)
+    );
+    const fresh = c.replies
+      .filter((x) => !known.has(x.id))
+      .sort((a, b) => Number(isOwn(acc, b)) - Number(isOwn(acc, a)) || (a.timestamp ?? "").localeCompare(b.timestamp ?? ""));
+    for (const x of fresh) {
+      const r = await ingestComment(
+        acc,
+        { external_id: x.id, media_id: c.media_id, media_permalink: c.media_permalink, parent_id: c.external_id, username: x.username, text: x.text, commented_at: x.timestamp, hidden: x.hidden },
+        "poll"
+      );
+      if (r) added++;
+      if (r?.status === "new") threadNew++;
+    }
+    await q(
+      `update ig_comments c set hidden=v.hidden, media_permalink=coalesce(c.media_permalink,$4)
+         from unnest($2::text[], $3::boolean[]) as v(external_id, hidden)
+        where c.account_id=$1 and c.external_id=v.external_id and c.hidden is distinct from v.hidden`,
+      [acc.id, c.replies.map((x) => x.id), c.replies.map((x) => x.hidden), c.media_permalink]
+    );
+    // Теперь известны все наши ответы в ветке — пересчитываем, кто ждёт ответа.
+    const rec = await reconcileThread(acc, c.external_id);
+    threadNew += rec.opened;
+    marked += rec.closed;
   }
-  return { added, marked };
+  return { added, marked, thread_new: threadNew };
+}
+
+/* ── Выдача: MCP list_comments и страница «Комментарии» ── */
+
+export type CommentFilter = "new" | "done" | "all";
+const FILTER_SQL: Record<CommentFilter, string> = {
+  new: "c.status in ('new','failed')",
+  done: "c.status in ('replied','hidden')",
+  all: "c.status <> 'ignored'",
+};
+
+export type ListedComment = CommentRow & {
+  commented_at: Date | null;
+  hidden: boolean;
+  media_permalink: string | null;
+  suggested_reply: string | null;
+  suggested_dm: string | null;
+  reply_text: string | null;
+  dm_sent_at: Date | null;
+  auto_acted: boolean;
+  last_error: string | null;
+  rule_name: string | null;
+  rule_action: string | null;
+  rule_auto: boolean | null;
+  /** Для ответа в ветке: на чей комментарий отвечают и наш последний ответ в ветке перед этим комментарием. */
+  parent_username: string | null;
+  parent_text: string | null;
+  our_reply_text: string | null;
+  our_reply_at: Date | null;
+};
+
+/** Комментарии аккаунта (и ответы в ветках, которые ждут нас) — новые сверху, с контекстом ветки. */
+export async function listComments(accountId: string, filter: CommentFilter, limit: number, offset = 0) {
+  return q<ListedComment>(
+    `select c.*, r.name as rule_name, r.action as rule_action, r.auto as rule_auto,
+            p.username as parent_username, p.text as parent_text, ours.text as our_reply_text, ours.at as our_reply_at
+       from ig_comments c
+       join social_accounts a on a.id = c.account_id
+       left join comment_rules r on r.id = c.matched_rule_id
+       left join ig_comments p on p.account_id = c.account_id and p.external_id = c.parent_id
+       left join lateral (
+         select o.text, o.at from (
+           select x.text, x.commented_at as at from ig_comments x
+            where x.account_id = c.account_id and (x.external_id = c.parent_id or x.parent_id = c.parent_id)
+              and (lower(x.username) = lower(a.username) or x.from_id = a.external_id)
+           union all
+           select x.reply_text, x.replied_at from ig_comments x
+            where x.account_id = c.account_id and (x.external_id = c.parent_id or x.parent_id = c.parent_id)
+              and x.reply_text is not null and x.replied_at is not null
+         ) o
+         where o.at <= coalesce(c.commented_at, now())
+         order by o.at desc limit 1
+       ) ours on c.parent_id is not null
+      where c.account_id = $1 and (${FILTER_SQL[filter]})
+      order by c.commented_at desc nulls last limit $2 offset $3`,
+    [accountId, limit, offset]
+  );
+}
+
+/** Сколько комментариев (вместе с ответами в ветках) в каждой вкладке. */
+export async function countComments(accountId: string): Promise<Record<CommentFilter, number>> {
+  const r = await one<Record<CommentFilter, number>>(
+    `select count(*) filter (where ${FILTER_SQL.new})::int as "new",
+            count(*) filter (where ${FILTER_SQL.done})::int as "done",
+            count(*) filter (where ${FILTER_SQL.all})::int as "all"
+       from ig_comments c where c.account_id = $1`,
+    [accountId]
+  );
+  return r ?? { new: 0, done: 0, all: 0 };
 }

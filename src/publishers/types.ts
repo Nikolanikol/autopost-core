@@ -101,8 +101,8 @@ export interface CommentItem {
   text: string;
   timestamp: string | null;
   hidden: boolean;
-  /** Ответы под комментарием (нужны, чтобы понять, отвечали ли мы уже). */
-  replies: { id: string; username: string | null; text: string }[];
+  /** Ответы в ветке под комментарием (наши и чужие): по ним видно, отвечали ли мы и что написали после нас. */
+  replies: { id: string; username: string | null; text: string; timestamp: string | null; hidden: boolean }[];
 }
 
 export interface OnlineDay {

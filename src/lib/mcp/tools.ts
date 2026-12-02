@@ -6,7 +6,7 @@ import type { ApiKeyContext } from "@/lib/apiAuth";
 import { listAccounts } from "@/lib/accounts";
 import { syncAccountAnalytics } from "@/lib/analytics";
 import { accountSummary, audience, dailySeries, onlineHours, topMedia } from "@/lib/analyticsQueries";
-import { ignoreComment, perform, syncComments } from "@/lib/comments";
+import { ignoreComment, listComments, perform, syncComments } from "@/lib/comments";
 import { one, q } from "@/lib/db";
 import { ignoreConversation, replyToConversation, replyWindow, syncMessages } from "@/lib/messages";
 import { probeUrl, registerMediaUrl } from "@/lib/media";
@@ -140,7 +140,8 @@ export function buildServer(ctx: ApiKeyContext) {
       const brand = await pickBrand(ctx, b);
       const accounts = await q<any>(
         `select a.id, a.username, a.platform, a.status,
-                (select count(*) from ig_comments c where c.account_id=a.id and c.status in ('new','failed') and c.parent_id is null)::int as new_comments,
+                (select count(*) from ig_comments c where c.account_id=a.id and c.status in ('new','failed'))::int as new_comments,
+                (select count(*) from ig_comments c where c.account_id=a.id and c.status in ('new','failed') and c.parent_id is not null)::int as new_thread_replies,
                 (select count(*) from ig_conversations v where v.account_id=a.id and v.status='new')::int as new_messages
            from social_accounts a where a.workspace_id=$1 order by a.username`,
         [brand.id]
@@ -491,7 +492,8 @@ export function buildServer(ctx: ApiKeyContext) {
 
   tool(
     "list_comments",
-    "Комментарии под публикациями аккаунта. status: new — ждут ответа, done — обработанные, all. В ответе есть id (для ответа/скрытия), текст, автор, подобранное правило и заготовка ответа.",
+    "Комментарии под публикациями аккаунта. status: new — ждут ответа, done — обработанные, all. В ответе есть id (для ответа/скрытия), текст, автор, подобранное правило и заготовка ответа. " +
+      "Сюда же попадают ответы в ветках, где человек продолжает разговор после нашего ответа: у них есть поле thread — на чей комментарий это ответ и наш последний ответ в ветке перед ним.",
     {
       brand: brandArg,
       account: accountArg,
@@ -502,21 +504,41 @@ export function buildServer(ctx: ApiKeyContext) {
     async ({ brand: b, account, status, limit }) => {
       const brand = await pickBrand(ctx, b);
       const acc = await pickAccount(brand, account);
-      const st = status === "new" ? "c.status in ('new','failed')" : status === "done" ? "c.status in ('replied','hidden')" : "c.status <> 'ignored'";
-      const rows = await q<any>(
-        `select c.id, c.username, c.text, c.commented_at, c.status, c.hidden, c.media_permalink, c.suggested_reply, c.suggested_dm,
-                c.reply_text, c.last_error, r.name as rule
-           from ig_comments c left join comment_rules r on r.id = c.matched_rule_id
-          where c.account_id=$1 and c.parent_id is null and ${st} order by c.commented_at desc nulls last limit $2`,
-        [acc.id, limit]
-      );
-      return { account: "@" + acc.username, count: rows.length, comments: rows.map((r) => ({ ...r, username: "@" + r.username, commented_at: when(r.commented_at, brand.timezone) })) };
+      const rows = await listComments(acc.id, status, limit);
+      return {
+        account: "@" + acc.username,
+        count: rows.length,
+        comments: rows.map((r) => ({
+          id: r.id,
+          username: "@" + r.username,
+          text: r.text,
+          commented_at: when(r.commented_at, brand.timezone),
+          status: r.status,
+          hidden: r.hidden,
+          media_permalink: r.media_permalink,
+          suggested_reply: r.suggested_reply,
+          suggested_dm: r.suggested_dm,
+          reply_text: r.reply_text,
+          last_error: r.last_error,
+          rule: r.rule_name,
+          ...(r.parent_id
+            ? {
+                thread: {
+                  reply_to: { username: r.parent_username ? "@" + r.parent_username : null, text: r.parent_text },
+                  our_last_reply: r.our_reply_text ? { text: r.our_reply_text, at: when(r.our_reply_at, brand.timezone) } : null,
+                  how_to_reply: `reply_comment с этим id: ответ уйдёт в ту же ветку, @${r.username} в начале подставится сам`,
+                },
+              }
+            : {}),
+        })),
+      };
     }
   );
 
   tool(
     "reply_comment",
-    "Ответить на комментарий (ПУБЛИЧНО, необратимо) и/или отправить автору одно личное сообщение (до 7 дней после комментария). Отвечать можно только на комментарии верхнего уровня. Покажи пользователю текст до отправки.",
+    "Ответить на комментарий (ПУБЛИЧНО, необратимо) и/или отправить автору одно личное сообщение (до 7 дней после комментария). " +
+      "Если это ответ в ветке (у него есть thread в list_comments), ответ уйдёт в ту же ветку с упоминанием @автора в начале. Покажи пользователю текст до отправки.",
     {
       brand: brandArg,
       comment_id: z.string().uuid().describe("id из list_comments"),
@@ -528,10 +550,18 @@ export function buildServer(ctx: ApiKeyContext) {
       const brand = await pickBrand(ctx, b);
       const c = await ownComment(brand, comment_id);
       if (!reply?.trim() && !dm?.trim()) throw new ToolError("Нужен reply и/или dm");
-      if (c.parent_id) throw new ToolError("Это ответ в ветке — Instagram позволяет отвечать только на комментарии верхнего уровня");
-      if (c.status === "replied" && reply) throw new ToolError("На этот комментарий уже отвечено");
+      if (c.username && c.account_username && c.username.toLowerCase() === c.account_username.toLowerCase())
+        throw new ToolError("Это наш собственный комментарий");
+      // Защита от двойного ответа — по самому комментарию: у ответа в ветке свой статус, родитель не мешает.
+      if (c.status === "replied" && reply) throw new ToolError(c.parent_id ? "На этот ответ в ветке уже отвечено" : "На этот комментарий уже отвечено");
       const r = await perform(comment_id, { reply: reply?.trim() || undefined, dm: dm?.trim() || undefined });
-      return { ok: r.ok, errors: r.errors, comment: `@${c.username}: ${String(c.text).slice(0, 80)}` };
+      return {
+        ok: r.ok,
+        errors: r.errors,
+        comment: `@${c.username}: ${String(c.text).slice(0, 80)}`,
+        ...(r.reply_text ? { sent_reply: r.reply_text } : {}),
+        ...(c.parent_id ? { thread: true } : {}),
+      };
     }
   );
 

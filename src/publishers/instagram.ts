@@ -41,6 +41,12 @@ async function api<T = any>(token: string, method: "GET" | "POST", path: string,
   return data as T;
 }
 
+// Опрос комментариев: страниц по 50 комментариев под одной публикацией и страниц ответов в одной ветке.
+const COMMENT_PAGES = 10;
+const REPLY_PAGE = 50;
+const REPLY_PAGES = 4;
+const REPLY_FIELDS = "id,text,username,timestamp,hidden";
+
 const RATIO_MIN = 4 / 5;
 const RATIO_MAX = 1.91;
 
@@ -329,24 +335,48 @@ export const instagram: Publisher = {
     const targets = (media.data ?? [])
       .filter((m) => (m.comments_count ?? 0) > 0 && (!m.timestamp || new Date(m.timestamp).getTime() >= since))
       .slice(0, maxMedia);
+    type Page = { data?: any[]; paging?: { cursors?: { after?: string }; next?: string } };
+    const nextCursor = (p: Page | undefined) => (p?.paging?.next ? p.paging.cursors?.after : undefined);
+    const reply = (x: any) => ({
+      id: String(x.id),
+      username: x.username ?? null,
+      text: x.text ?? "",
+      timestamp: x.timestamp ?? null,
+      hidden: Boolean(x.hidden),
+    });
     for (const m of targets) {
-      const r = await api<{ data: any[] }>(token, "GET", `${m.id}/comments`, {
-        fields: "id,text,username,timestamp,hidden,replies{id,text,username}",
-        limit: "50",
-      });
-      for (const c of r.data ?? []) {
-        out.push({
-          external_id: c.id,
-          media_id: m.id,
-          media_permalink: m.permalink ?? null,
-          parent_id: null,
-          username: c.username ?? null,
-          from_id: null,
-          text: c.text ?? "",
-          timestamp: c.timestamp ?? null,
-          hidden: Boolean(c.hidden),
-          replies: (c.replies?.data ?? []).map((x: any) => ({ id: x.id, username: x.username ?? null, text: x.text ?? "" })),
+      // Комментарии верхнего уровня — все страницы (под залетевшим роликом их сотни), но не больше COMMENT_PAGES.
+      let after: string | undefined;
+      for (let page = 0; page < COMMENT_PAGES; page++) {
+        const r = await api<Page>(token, "GET", `${m.id}/comments`, {
+          fields: `id,text,username,timestamp,hidden,replies{${REPLY_FIELDS}}`,
+          limit: "50",
+          ...(after ? { after } : {}),
         });
+        for (const c of r.data ?? []) {
+          const replies = (c.replies?.data ?? []).map(reply);
+          // Длинная ветка: остальные ответы — отдельными запросами к /{comment-id}/replies.
+          let rAfter = nextCursor(c.replies);
+          for (let rp = 1; rAfter && rp < REPLY_PAGES; rp++) {
+            const more = await api<Page>(token, "GET", `${c.id}/replies`, { fields: REPLY_FIELDS, limit: String(REPLY_PAGE), after: rAfter });
+            replies.push(...(more.data ?? []).map(reply));
+            rAfter = more.data?.length ? nextCursor(more) : undefined;
+          }
+          out.push({
+            external_id: c.id,
+            media_id: m.id,
+            media_permalink: m.permalink ?? null,
+            parent_id: null,
+            username: c.username ?? null,
+            from_id: null,
+            text: c.text ?? "",
+            timestamp: c.timestamp ?? null,
+            hidden: Boolean(c.hidden),
+            replies,
+          });
+        }
+        after = r.data?.length ? nextCursor(r) : undefined;
+        if (!after) break;
       }
     }
     return out;

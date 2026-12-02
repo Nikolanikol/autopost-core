@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { countComments, listComments, type CommentFilter } from "@/lib/comments";
 import { defaultWorkspaceId, q } from "@/lib/db";
 import { workspaceTz } from "@/lib/slots";
 import { fmtIn } from "@/lib/tz";
@@ -15,10 +16,10 @@ const STATUS: Record<string, { label: string; cls: string }> = {
   ignored: { label: "пропущен", cls: "s-canceled" },
   failed: { label: "ошибка", cls: "s-failed" },
 };
-const TABS: Record<string, { label: string; sql: string }> = {
-  new: { label: "Новые", sql: "c.status in ('new', 'failed')" },
-  done: { label: "Обработанные", sql: "c.status in ('replied', 'hidden')" },
-  all: { label: "Все", sql: "c.status <> 'ignored' or c.parent_id is null" },
+const TABS: Record<CommentFilter, { label: string }> = {
+  new: { label: "Новые" },
+  done: { label: "Обработанные" },
+  all: { label: "Все" },
 };
 const ACTION_LABEL: Record<string, string> = { reply: "ответ", reply_dm: "ответ + личное сообщение", dm: "личное сообщение", hide: "скрыть" };
 
@@ -38,25 +39,14 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
       </>
     );
   const acc = accounts.find((a) => a.id === sp.account) ?? accounts.find((a) => a.status === "active") ?? accounts[0];
-  const tab = sp.t && TABS[sp.t] ? sp.t : "new";
+  const tab: CommentFilter = sp.t && sp.t in TABS ? (sp.t as CommentFilter) : "new";
   const href = (o: Record<string, string>) => `/comments?${new URLSearchParams({ account: acc.id, t: tab, ...o })}`;
 
-  const counts = await q<{ status: string; n: string }>(
-    "select status, count(*) as n from ig_comments where account_id=$1 and parent_id is null group by status",
-    [acc.id]
-  );
-  const cnt = (...st: string[]) => counts.filter((c) => st.includes(c.status)).reduce((s, c) => s + Number(c.n), 0);
-  const tabCount: Record<string, number> = { new: cnt("new", "failed"), done: cnt("replied", "hidden"), all: cnt("new", "failed", "replied", "hidden") };
-
+  // Вместе с комментариями — ответы в ветках, где человек продолжает разговор после нашего ответа.
+  const tabCount = await countComments(acc.id);
   const totalRows = tabCount[tab];
   const pg = pageFrom(sp.p, totalRows);
-  const rows = await q<any>(
-    `select c.*, r.name as rule_name, r.action as rule_action, r.auto as rule_auto
-       from ig_comments c left join comment_rules r on r.id = c.matched_rule_id
-      where c.account_id=$1 and c.parent_id is null and c.status <> 'ignored' and (${TABS[tab].sql})
-      order by c.commented_at desc nulls last limit ${PAGE_SIZE} offset $2`,
-    [acc.id, pg.offset]
-  );
+  const rows = await listComments(acc.id, tab, PAGE_SIZE, pg.offset);
 
   return (
     <>
@@ -80,7 +70,7 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
         <span style={{ flex: 1 }} />
         {Object.entries(TABS).map(([k, v]) => (
           <Link key={k} href={href({ t: k })} className={`pill ${k === tab ? "on" : ""}`}>
-            {v.label} {tabCount[k] ? `· ${tabCount[k]}` : ""}
+            {v.label} {tabCount[k as CommentFilter] ? `· ${tabCount[k as CommentFilter]}` : ""}
           </Link>
         ))}
       </div>
@@ -91,7 +81,7 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
         </div>
       )}
 
-      {rows.map((c: any) => {
+      {rows.map((c) => {
         const st = STATUS[c.status] ?? { label: c.status, cls: "" };
         const open = c.status === "new" || c.status === "failed";
         return (
@@ -106,11 +96,24 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
               </div>
               <span className={`chip ${st.cls}`}>{st.label}{c.hidden && c.status !== "hidden" ? " · скрыт" : ""}</span>
             </div>
+            {c.parent_id && (
+              <div className="small" style={{ marginTop: 8, paddingLeft: 10, borderLeft: "3px solid var(--line)" }}>
+                <div className="muted">
+                  Ответ в ветке{c.parent_username ? ` под комментарием @${c.parent_username}` : ""}
+                  {c.parent_text ? <>: «{c.parent_text}»</> : null}
+                </div>
+                {c.our_reply_text && (
+                  <div>
+                    <span className="muted">Наш ответ в ветке{c.our_reply_at ? ` (${fmtIn(c.our_reply_at, tz)})` : ""}:</span> {c.our_reply_text}
+                  </div>
+                )}
+              </div>
+            )}
             <p style={{ margin: "8px 0", whiteSpace: "pre-wrap" }}>{c.text}</p>
 
             {c.rule_name && (
               <div className="muted small">
-                Правило «{c.rule_name}» ({ACTION_LABEL[c.rule_action] ?? c.rule_action}
+                Правило «{c.rule_name}» ({ACTION_LABEL[c.rule_action ?? ""] ?? c.rule_action}
                 {c.rule_auto ? ", авто" : ", ждёт вашего подтверждения"})
               </div>
             )}
@@ -127,7 +130,12 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
             {open ? (
               <form action={replyCommentAction} style={{ marginTop: 10 }}>
                 <input type="hidden" name="id" value={c.id} />
-                <Area name="reply" defaultValue={c.suggested_reply ?? ""} placeholder="Ответ в комментариях" style={{ minHeight: 64 }} />
+                <Area
+                  name="reply"
+                  defaultValue={c.suggested_reply ?? ""}
+                  placeholder={c.parent_id ? `Ответ в ветку — @${c.username ?? "автор"} подставится в начале сам` : "Ответ в комментариях"}
+                  style={{ minHeight: 64 }}
+                />
                 <Check name="with_dm" defaultChecked={Boolean(c.suggested_dm)}>ещё отправить личное сообщение (одно, в течение 7 дней)</Check>
                 <Area name="dm" defaultValue={c.suggested_dm ?? ""} placeholder="Текст личного сообщения" style={{ minHeight: 56 }} />
                 <div className="row" style={{ gap: 8, marginTop: 8 }}>

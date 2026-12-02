@@ -13,6 +13,7 @@
     "db:migrate": "tsx --env-file=.env scripts/migrate.ts",
     "seed:ig": "tsx --env-file=.env scripts/seed-ig-account.ts",
     "typecheck": "tsc --noEmit",
+    "test": "tsx --test 'src/**/*.test.ts'",
     "ig:check": "node --env-file=.env ig-test.mjs check"
   },
   "dependencies": {
