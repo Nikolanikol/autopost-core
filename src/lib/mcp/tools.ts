@@ -7,6 +7,9 @@ import { listAccounts } from "@/lib/accounts";
 import { syncAccountAnalytics } from "@/lib/analytics";
 import { accountSummary, audience, dailySeries, onlineHours, topMedia } from "@/lib/analyticsQueries";
 import { ignoreComment, listComments, perform, syncComments } from "@/lib/comments";
+import { BufferApiError, createBufferPost, listBufferChannels, listBufferScheduledPosts, type BufferChannel, type BufferPostSchedule } from "@/lib/bufferApi";
+import { prepareBufferAssets } from "@/lib/bufferMedia";
+import { matchBufferChannels, planBufferChannel, type ChannelPlan } from "@/lib/bufferRules";
 import { one, q } from "@/lib/db";
 import { ignoreConversation, replyToConversation, replyWindow, syncMessages } from "@/lib/messages";
 import { probeUrl, registerMediaUrl } from "@/lib/media";
@@ -61,6 +64,15 @@ async function pickAccount(brand: Brand, arg?: string): Promise<Acc> {
   throw new ToolError(`Укажите account (@username или id). В бренде «${brand.name}»: ${accs.map((x) => "@" + x.username).join(", ") || "нет аккаунтов"}`);
 }
 
+async function bufferChannelsOf(brand: Brand): Promise<BufferChannel[]> {
+  try {
+    return (await listBufferChannels(brand.id)).channels;
+  } catch (e) {
+    if (e instanceof BufferApiError) throw new ToolError(`Buffer недоступен для бренда «${brand.name}»: ${e.message}`);
+    throw e;
+  }
+}
+
 const when = (d: Date | string | null, tz: string) =>
   d ? { utc: new Date(d).toISOString(), local: fmtIn(new Date(d), tz) } : null;
 
@@ -80,7 +92,8 @@ const INSTRUCTIONS = `Сервис автопостинга и аналитик�
 4. Перед планированием посмотри list_queue, чтобы не ставить два поста на одно время и видеть порядок публикаций.
 5. Аналитика берётся из базы (обновляется раз в 3 часа); analytics_refresh запрашивай только если нужны свежие цифры.
 6. Не делай выводов по нулям: у новых аккаунтов (<100 подписчиков) Instagram не отдаёт часть метрик.
-7. Ошибки инструментов возвращаются текстом — прочти причину и исправь запрос, а не повторяй его вслепую.`;
+7. Ошибки инструментов возвращаются текстом — прочти причину и исправь запрос, а не повторяй его вслепую.
+8. Площадки: Instagram публикуется напрямую (accounts), Threads, YouTube и TikTok — через каналы Buffer (buffer_channels; список — list_buffer_channels). У Threads отдельный короткий текст threads_text (лимит 500 байт UTF-8, кириллица занимает 2 байта на букву), у YouTube свой заголовок youtube_title (до 100 знаков), YouTube и TikTok требуют видео. В Buffer Free до 10 запланированных постов в очереди канала — смотри list_buffer_queue. Комментарии и сообщения Threads, YouTube и TikTok через API недоступны (только Instagram). Повтор Buffer-only вызова создаёт дубль.`;
 
 export function buildServer(ctx: ApiKeyContext) {
   const server = new McpServer({ name: "autopost-core", version: "1.0.0" }, { instructions: INSTRUCTIONS });
@@ -301,27 +314,93 @@ export function buildServer(ctx: ApiKeyContext) {
   });
 
   tool(
+    "list_buffer_channels",
+    "Каналы Buffer бренда (Threads, YouTube, TikTok): id, сервис, имя, пауза очереди, отключение. Только чтение. id, имя или сервис канала передаются в create_post.buffer_channels.",
+    { brand: brandArg },
+    { readOnly: true, external: true },
+    async ({ brand: b }) => {
+      const brand = await pickBrand(ctx, b);
+      const channels = await bufferChannelsOf(brand);
+      return {
+        brand: brand.name,
+        count: channels.length,
+        channels: channels.map((c) => ({ id: c.id, service: c.service, name: c.name, paused: c.isQueuePaused, disconnected: c.isDisconnected })),
+      };
+    }
+  );
+
+  tool(
+    "list_buffer_queue",
+    "Запланированные посты Buffer: канал, время (в поясе бренда), начало текста, статус и число запланированных на каждый канал. В Free-плане Buffer до 10 постов в очереди канала. Только чтение.",
+    { brand: brandArg, channel: z.string().optional().describe("id, имя или сервис канала; по умолчанию все каналы") },
+    { readOnly: true, external: true },
+    async ({ brand: b, channel }) => {
+      const brand = await pickBrand(ctx, b);
+      const all = (await bufferChannelsOf(brand)).filter((c) => !c.isDisconnected);
+      let selected = all;
+      if (channel) {
+        const m = matchBufferChannels([channel], all);
+        if (m.errors.length) throw new ToolError(m.errors.join("\n"));
+        selected = m.channels;
+      }
+      let posts;
+      try {
+        posts = await listBufferScheduledPosts(brand.id, selected.map((c) => c.id));
+      } catch (e) {
+        if (e instanceof BufferApiError) throw new ToolError(`Buffer: ${e.message}`);
+        throw e;
+      }
+      const FREE_LIMIT = 10;
+      return {
+        brand: brand.name,
+        timezone: brand.timezone,
+        free_plan_limit_per_channel: FREE_LIMIT,
+        per_channel: selected.map((c) => {
+          const n = posts.filter((p) => p.channelId === c.id).length;
+          return { id: c.id, service: c.service, name: c.name, paused: c.isQueuePaused, scheduled: n, free_slots_left: Math.max(0, FREE_LIMIT - n) };
+        }),
+        note: posts.length >= 100 ? "Показаны первые 100 постов организации; счётчики могут быть занижены" : undefined,
+        posts: posts.map((p) => ({
+          id: p.id,
+          channel: p.channel?.name,
+          service: p.channel?.service,
+          status: p.status,
+          due_at: when(p.dueAt, brand.timezone),
+          text: (p.text ?? "").slice(0, 80),
+        })),
+      };
+    }
+  );
+
+  tool(
     "create_post",
-    "Создать пост (фото или Reels) в один или несколько аккаунтов бренда. ПУБЛИЧНОЕ действие: покажи пользователю текст и время до отправки. dry_run=true только проверяет медиа и показывает время выхода, ничего не создавая.",
+    "Создать пост в аккаунты Instagram бренда (accounts) и/или каналы Buffer — Threads, YouTube, TikTok (buffer_channels). ПУБЛИЧНОЕ действие: покажи пользователю текст и время до отправки. dry_run=true только проверяет каналы, медиа, длины и показывает время выхода, ничего не создавая.",
     {
       brand: brandArg,
       caption: z.string().max(2200).default("").describe("Подпись"),
       media_urls: z.array(z.string().url()).default([]).describe("Публичные https-URL (jpeg / mp4)"),
       media_ids: z.array(z.string().uuid()).default([]).describe("id из add_media"),
-      accounts: z.array(z.string()).min(1).describe("@username или id аккаунтов бренда"),
-      type: z.enum(["reel", "feed", "story"]).optional().describe("По умолчанию: видео → reel, фото → feed"),
+      accounts: z.array(z.string()).default([]).describe("@username или id аккаунтов Instagram бренда"),
+      buffer_channels: z.array(z.string()).default([]).describe("Каналы Buffer: id, имя канала или сервис ('threads' / 'youtube' / 'tiktok'); список — list_buffer_channels. Нужен хотя бы один из accounts / buffer_channels"),
+      threads_text: z.string().optional().describe("Отдельный короткий текст для Threads (лимит 500 байт UTF-8); иначе уйдёт caption"),
+      youtube_title: z.string().max(100).optional().describe("Заголовок YouTube (до 100 знаков); иначе первая строка подписи"),
+      youtube_privacy: z.enum(["public", "unlisted", "private"]).optional().describe("YouTube: по умолчанию public"),
+      youtube_made_for_kids: z.boolean().optional().describe("YouTube: видео для детей (по умолчанию false)"),
+      tiktok_title: z.string().optional().describe("TikTok: заголовок (необязательно)"),
+      type: z.enum(["reel", "feed", "story"]).optional().describe("Instagram: по умолчанию видео → reel, фото → feed"),
       share_to_feed: z.boolean().optional().describe("Reels: показывать ещё и в ленте (по умолчанию да)"),
       cover_url: z.string().url().optional().describe("Reels: обложка картинкой (приоритетнее кадра)"),
-      cover_time_sec: z.number().min(0).optional().describe("Reels: обложка из кадра видео на этой секунде (например 4.5)"),
-      first_comment: z.string().max(2200).optional().describe("Первый комментарий: аккаунт оставит его сразу после публикации"),
-      ai_generated: z.boolean().optional().describe("Поставить метку «создано ИИ» (AI info)"),
-      schedule: z.string().describe("'next_slot' (рекомендуется), 'now' или ISO-время со смещением, напр. 2026-12-01T10:00:00+03:00"),
-      idempotency_key: z.string().max(200).optional().describe("Повтор с тем же ключом не создаст дубль"),
+      cover_time_sec: z.number().min(0).optional().describe("Обложка из кадра видео на этой секунде (например 4.5): Instagram, а в Buffer — TikTok"),
+      first_comment: z.string().max(2200).optional().describe("Instagram: первый комментарий, аккаунт оставит его сразу после публикации"),
+      ai_generated: z.boolean().optional().describe("Метка «создано ИИ»: Instagram AI info, в Buffer — isAiGenerated для YouTube/TikTok. Если не задан, не передаётся"),
+      schedule: z.string().describe("'next_slot' (рекомендуется; в Buffer — собственная очередь канала), 'now' или ISO-время со смещением, напр. 2026-12-01T10:00:00+03:00"),
+      idempotency_key: z.string().max(200).optional().describe("Повтор с тем же ключом не создаст дубль (работает, если есть Instagram-цель)"),
       dry_run: z.boolean().default(false),
     },
     { external: true },
     async (a) => {
       const brand = await pickBrand(ctx, a.brand);
+      if (a.accounts.length === 0 && a.buffer_channels.length === 0) throw new ToolError("Укажите accounts (Instagram) и/или buffer_channels (Threads, YouTube, TikTok)");
       const accs: Acc[] = [];
       for (const x of a.accounts) accs.push(await pickAccount(brand, x));
       const options: Record<string, unknown> = {};
@@ -333,6 +412,37 @@ export function buildServer(ctx: ApiKeyContext) {
       if (a.ai_generated) options.ai_generated = true;
       if (!/^(now|next_slot)$/.test(a.schedule) && Number.isNaN(Date.parse(a.schedule)))
         throw new ToolError("schedule: 'now', 'next_slot' или ISO-время со смещением, напр. 2026-12-01T10:00:00+03:00");
+
+      // Каналы Buffer сопоставляются до любых действий: ошибка выбора канала не должна оставить полусозданный пост.
+      let bufferChannels: BufferChannel[] = [];
+      if (a.buffer_channels.length) {
+        const m = matchBufferChannels(a.buffer_channels, await bufferChannelsOf(brand));
+        if (m.errors.length) throw new ToolError(m.errors.join("\n"));
+        bufferChannels = m.channels;
+      }
+      const planFor = (assets: { url: string; kind: "image" | "video" }[]): ChannelPlan[] =>
+        bufferChannels.map((c) =>
+          planBufferChannel(c, {
+            caption: a.caption,
+            threadsText: a.threads_text,
+            youtubeTitle: a.youtube_title,
+            youtubePrivacy: a.youtube_privacy,
+            youtubeMadeForKids: a.youtube_made_for_kids,
+            tiktokTitle: a.tiktok_title,
+            coverTimeSec: a.cover_time_sec,
+            aiGenerated: a.ai_generated,
+            assets,
+          })
+        );
+      const bufferSchedule: BufferPostSchedule =
+        a.schedule === "next_slot" ? "queue" : a.schedule === "now" ? "now" : { at: new Date(a.schedule).toISOString() };
+      const scheduleWarnings: string[] = [];
+      if (bufferChannels.length && a.schedule === "next_slot")
+        scheduleWarnings.push("next_slot для Buffer = addToQueue: пост встанет в собственную очередь канала Buffer, его время может отличаться от слота Instagram");
+      if (bufferChannels.length && accs.length === 0)
+        scheduleWarnings.push("Только Buffer: idempotency_key не защищает от дубля, повторный вызов создаст новые посты в Buffer");
+      const bufferTime = () =>
+        a.schedule === "next_slot" ? "очередь Buffer (время назначит Buffer)" : when(a.schedule === "now" ? new Date() : new Date(a.schedule), brand.timezone);
 
       if (a.dry_run) {
         const media: MediaItem[] = [];
@@ -349,38 +459,91 @@ export function buildServer(ctx: ApiKeyContext) {
           if (rows.length !== a.media_ids.length) throw new ToolError("Часть media_ids не найдена в этом бренде");
           media.push(...rows);
         }
-        if (media.length === 0) throw new ToolError("Нужно хотя бы одно медиа (media_urls или media_ids)");
+        if (media.length === 0 && accs.length) throw new ToolError("Нужно хотя бы одно медиа (media_urls или media_ids)");
         const issues = accs.flatMap((acc) =>
           [...(acc.status !== "active" ? [{ level: "error", message: "аккаунт требует переподключения" }] : []), ...publisherFor(acc.platform).validate(media, options)].map((i) => ({ ...i, account: "@" + acc.username }))
         );
         let at: Date | null = null;
-        if (a.schedule === "now") at = new Date();
-        else if (a.schedule === "next_slot") at = await nextFreeSlot(brand.id, accs[0].id);
-        else at = new Date(a.schedule);
-        if (a.schedule === "next_slot" && !at) issues.push({ level: "error", message: "нет слотов расписания", account: "@" + accs[0].username });
-        return { dry_run: true, would_succeed: !issues.some((i) => i.level === "error"), publish_at: when(at, brand.timezone), accounts: accs.map((x) => "@" + x.username), issues };
+        if (accs.length) {
+          if (a.schedule === "now") at = new Date();
+          else if (a.schedule === "next_slot") at = await nextFreeSlot(brand.id, accs[0].id);
+          else at = new Date(a.schedule);
+          if (a.schedule === "next_slot" && !at) issues.push({ level: "error", message: "нет слотов расписания", account: "@" + accs[0].username });
+        }
+        const plans = planFor(media.map((m) => ({ url: m.public_url, kind: m.kind as "image" | "video" })));
+        const buffer = plans.map((p) => ({
+          channel_id: p.channel.id,
+          service: p.channel.service,
+          channel: p.channel.name,
+          would_succeed: p.errors.length === 0,
+          publish_at: bufferTime(),
+          text: p.text,
+          metadata: p.metadata,
+          errors: p.errors,
+          warnings: p.warnings,
+        }));
+        return {
+          dry_run: true,
+          would_succeed: !issues.some((i) => i.level === "error") && buffer.every((x) => x.would_succeed),
+          publish_at: when(at, brand.timezone),
+          accounts: accs.map((x) => "@" + x.username),
+          issues,
+          buffer,
+          warnings: scheduleWarnings,
+        };
       }
 
-      const r = await createPost(
-        brand.id,
-        {
-          caption: a.caption,
-          media_urls: a.media_urls,
-          media_ids: a.media_ids,
-          targets: accs.map((acc) => ({ account_id: acc.id, options })),
-          schedule: a.schedule as any,
-          idempotency_key: a.idempotency_key,
-        },
-        "api"
-      );
-      const p: any = r.post;
+      let assets: { url: string; kind: "image" | "video" }[] = [];
+      if (bufferChannels.length && (a.media_ids.length || a.media_urls.length)) assets = await prepareBufferAssets(brand.id, a.media_ids, a.media_urls);
+      const plans = planFor(assets);
+
+      let direct: Awaited<ReturnType<typeof createPost>> | null = null;
+      if (accs.length) {
+        direct = await createPost(
+          brand.id,
+          {
+            caption: a.caption,
+            media_urls: a.media_urls,
+            media_ids: a.media_ids,
+            targets: accs.map((acc) => ({ account_id: acc.id, options })),
+            schedule: a.schedule as any,
+            idempotency_key: a.idempotency_key,
+          },
+          "api"
+        );
+      }
+
+      const buffer: unknown[] = [];
+      if (direct && !direct.created) {
+        for (const p of plans) buffer.push({ channel_id: p.channel.id, service: p.channel.service, channel: p.channel.name, ok: false, error: "Buffer не повторён: idempotency_key уже использован, чтобы не создать дубль" });
+      } else {
+        const results = await Promise.all(plans.map(async (p) => {
+          const base = { channel_id: p.channel.id, service: p.channel.service, channel: p.channel.name, warnings: p.warnings };
+          if (p.errors.length) return { ...base, ok: false, error: p.errors.join("; ") };
+          try {
+            const post = await createBufferPost(brand.id, { channelId: p.channel.id, text: p.text, assets: p.assets, schedule: bufferSchedule, metadata: p.metadata });
+            return { ...base, ok: true, buffer_post_id: post.id, status: post.status, due_at: when(post.dueAt, brand.timezone) ?? bufferTime() };
+          } catch (e) {
+            return { ...base, ok: false, error: (e as Error).message };
+          }
+        }));
+        buffer.push(...results);
+      }
+      const bufferOk = (buffer as { ok: boolean }[]).filter((x) => x.ok).length;
+      const p: any = direct?.post;
       return {
-        created: r.created,
-        post_id: p.id,
-        status: p.status,
-        publish_at: when(p.scheduled_at, brand.timezone),
-        targets: p.targets.map((t: any) => ({ account: "@" + t.username, status: t.status })),
-        warnings: r.warnings ?? [],
+        created: Boolean(direct?.created) || bufferOk > 0,
+        partial: buffer.length > 0 && bufferOk < buffer.length,
+        ...(p
+          ? {
+              post_id: p.id,
+              status: p.status,
+              publish_at: when(p.scheduled_at, brand.timezone),
+              targets: p.targets.map((t: any) => ({ account: "@" + t.username, status: t.status })),
+            }
+          : {}),
+        buffer,
+        warnings: [...(direct?.warnings ?? []), ...scheduleWarnings],
       };
     }
   );

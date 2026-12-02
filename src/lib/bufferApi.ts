@@ -1,5 +1,6 @@
 import { decrypt } from "./crypto";
 import { one } from "./db";
+import { buildAssetsLiteral, buildMetadataLiteral, type BufferMetadata } from "./bufferRules";
 
 const BUFFER_API_URL = "https://api.buffer.com";
 
@@ -116,7 +117,7 @@ export async function getBufferAggregatedMetrics(workspaceId: string, input: {
   return data.aggregatedPostMetrics;
 }
 
-export type BufferPostAsset = { url: string; kind: "image" | "video" };
+export type BufferPostAsset = { url: string; kind: "image" | "video"; /** Кадр обложки видео, мс (Instagram, TikTok, Pinterest). */ thumbnailOffsetMs?: number };
 export type BufferPostSchedule = "queue" | "now" | { at: string };
 
 function graphQLString(value: string) {
@@ -128,15 +129,13 @@ export async function createBufferPost(workspaceId: string, input: {
   text: string;
   assets: BufferPostAsset[];
   schedule: BufferPostSchedule;
+  /** Параметры площадки канала (YouTube, TikTok); передавать только для сервиса этого канала. */
+  metadata?: BufferMetadata;
 }) {
   const mode = input.schedule === "queue" ? "addToQueue" : input.schedule === "now" ? "shareNow" : "customScheduled";
   const dueAt = typeof input.schedule === "object" ? `dueAt: ${graphQLString(input.schedule.at)}` : "";
-  const assets = input.assets
-    .map((asset) => `{
-      ${asset.kind}: { url: ${graphQLString(asset.url)} }
-    }`)
-    .join(",");
-  const assetsInput = assets ? `assets: [${assets}]` : "";
+  const assetsInput = buildAssetsLiteral(input.assets);
+  const metadataInput = buildMetadataLiteral(input.metadata);
 
   const data = await graphQL<{
     createPost:
@@ -151,6 +150,7 @@ export async function createBufferPost(workspaceId: string, input: {
         mode: ${mode}
         ${dueAt}
         ${assetsInput}
+        ${metadataInput}
       }) {
         ... on PostActionSuccess { post { id dueAt status } }
         ... on MutationError { message }

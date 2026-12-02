@@ -84,3 +84,61 @@ YouTube или TikTok. Для Buffer используются те же `media_i
 - Buffer API включён в Free-план; API имеет отдельные лимиты запросов.
 - Buffer API публикует только каналы, подключённые к текущей организации Buffer. Список целей можно
   проверить через `GET /api/v1/buffer/channels`.
+
+## MCP
+
+MCP-сервер autopost-core ставит посты в Instagram (напрямую) и в каналы Buffer одним вызовом.
+
+- `list_buffer_channels` — каналы Buffer бренда: id, service (threads / youtube / tiktok), name, paused, disconnected.
+- `list_buffer_queue` — запланированные посты Buffer (канал, время в поясе бренда, начало текста, статус) и число
+  запланированных на каждый канал; в Free лимит 10 постов в очереди канала.
+- `create_post` — `accounts` (Instagram) необязателен, добавлен `buffer_channels`: id канала, имя канала или
+  сервис (`"threads"`, `"youtube"`, `"tiktok"`). При неоднозначности (например, два канала TikTok) вернётся
+  ошибка со списком. Нужен хотя бы один из `accounts` / `buffer_channels`.
+
+Параметры площадок (применяются только к своим каналам Buffer):
+
+| Параметр | Куда | Что делает |
+| --- | --- | --- |
+| `threads_text` | Threads | отдельный текст; иначе `caption`. Лимит 500 байт UTF-8 (кириллица — 2 байта на букву), при превышении ошибка в `dry_run` и отказ для этого канала |
+| `youtube_title` | YouTube | заголовок до 100 знаков; иначе первая строка `caption` (в `dry_run` предупреждение) |
+| `youtube_privacy` | YouTube | `public` (по умолчанию) / `unlisted` / `private` |
+| `youtube_made_for_kids` | YouTube | по умолчанию `false` |
+| `tiktok_title` | TikTok | необязательный заголовок |
+| `cover_time_sec` | TikTok (и Instagram) | кадр обложки, `thumbnailOffset` в мс; YouTube не поддерживается |
+| `ai_generated` | YouTube, TikTok | `isAiGenerated`; если не задан, не передаётся |
+
+В Buffer-метаданные YouTube также уходит `categoryId` (по умолчанию `"22"`; Buffer требует его при создании).
+`schedule`: ISO → `customScheduled` + `dueAt`, `now` → `shareNow`, `next_slot` → `addToQueue` (собственная
+очередь Buffer, время может отличаться от слота Instagram). `dry_run: true` ничего не создаёт в Buffer, но
+читает список каналов и показывает проверки и время по каждой цели. Результат реального вызова содержит
+отдельный блок `buffer` по каждому каналу (`ok`, id поста Buffer, `due_at` в поясе бренда); частичный успех
+не роняет вызов. Идемпотентность `idempotency_key` работает только при наличии Instagram-цели; Buffer-only
+повтор создаст дубль.
+
+Пример: Instagram + Threads + YouTube + TikTok одним вызовом.
+
+```json
+{
+  "brand": "AXIS",
+  "caption": "K5 из Кореи под ключ: считаем две цены\n\nПодробности в профиле. #axis",
+  "media_urls": ["https://post.example.com/media/k5.mp4"],
+  "accounts": ["@axiskoreancar"],
+  "buffer_channels": ["threads", "youtube", "tiktok"],
+  "threads_text": "K5 из Кореи под ключ: считаем две цены. Видео ниже.",
+  "youtube_title": "K5 из Кореи: две цены",
+  "youtube_privacy": "public",
+  "tiktok_title": "K5: две цены",
+  "cover_time_sec": 4.5,
+  "schedule": "2026-12-05T18:00:00+09:00",
+  "idempotency_key": "k5-two-prices",
+  "dry_run": true
+}
+```
+
+Сначала вызовите с `dry_run: true`, затем без него. Комментарии и сообщения Threads, YouTube и TikTok через
+API не доступны — только Instagram.
+
+Не проверено на живом Buffer: значения enum `YoutubePrivacy` (кроме `public`, значения по умолчанию) и
+`PostType` в справочнике не перечислены, поэтому `unlisted` / `private` передаются по аналогии с YouTube;
+`type` для YouTube (short / regularVideo) не передаётся.

@@ -2,8 +2,7 @@ import { NextResponse } from "next/server";
 import { handler, HttpError, requireApiKey } from "@/lib/apiAuth";
 import { createPost, listPosts } from "@/lib/posts";
 import { BufferApiError, createBufferPostsForChannels, listBufferChannels, type BufferPostAsset } from "@/lib/bufferApi";
-import { q } from "@/lib/db";
-import { registerMediaUrl } from "@/lib/media";
+import { prepareBufferAssets } from "@/lib/bufferMedia";
 import { z } from "zod";
 
 export const runtime = "nodejs";
@@ -30,22 +29,7 @@ export const POST = handler(async (req: Request) => {
     const mediaIds: string[] = Array.isArray(body.media_ids) ? body.media_ids.filter((id: unknown): id is string => typeof id === "string") : [];
     const mediaUrls: string[] = Array.isArray(body.media_urls) ? body.media_urls.filter((url: unknown): url is string => typeof url === "string") : [];
     if (mediaIds.length === 0 && mediaUrls.length === 0) throw new Error("Для Buffer укажите media_ids или media_urls");
-    const records = mediaIds.length
-      ? await q<{ id: string; public_url: string; kind: "image" | "video" }>(
-          "select id, public_url, kind from media where workspace_id=$1 and id = any($2)", [ws, mediaIds]
-        )
-      : [];
-    if (records.length !== mediaIds.length) throw new Error("Не все media_ids найдены в workspace");
-    let fromUrls: NonNullable<Awaited<ReturnType<typeof registerMediaUrl>>>[];
-    try {
-      const registered = await Promise.all(mediaUrls.map((url) => registerMediaUrl(ws, url)));
-      if (registered.some((media) => !media)) throw new Error("URL не вернул запись медиатеки");
-      fromUrls = registered.filter((media): media is NonNullable<typeof media> => Boolean(media));
-    } catch (error) {
-      throw new HttpError(422, `Не удалось подготовить медиа Buffer: ${(error as Error).message}`);
-    }
-    assets = [...records, ...fromUrls].map((media) => ({ url: media.public_url, kind: media.kind }));
-    if (assets.some((asset) => !asset.url.startsWith("https://"))) throw new Error("Медиа Buffer должны быть доступны по публичному HTTPS URL");
+    assets = await prepareBufferAssets(ws, mediaIds, mediaUrls);
     // До создания любого поста убеждаемся, что ключ Buffer действителен и выбранные каналы существуют.
     let channels: Awaited<ReturnType<typeof listBufferChannels>>["channels"];
     try {
