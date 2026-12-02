@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useMemo, useState, useTransition } from "react";
 import { PlatformIcon } from "@/components/PlatformIcon";
 import { Button } from "@/components/ui";
-import { calendarHref, filterPosts } from "@/lib/calendarView";
+import { calendarHref, filterPosts, groupByTime } from "@/lib/calendarView";
 import { zonedToUtc } from "@/lib/tz";
 import { reschedulePostAction } from "../actions";
 
@@ -110,23 +110,26 @@ export function Calendar({
             onDrop={(e) => drop(d.key, e.dataTransfer.getData("text/post"))}
           >
             <div className="cal-num">{d.day}</div>
-            {visible
-              .filter((p) => p.day === d.key)
-              .map((p) => (
-                <div
-                  key={p.id}
-                  className={`cal-post s-${p.status}`}
-                  draggable={p.status === "scheduled"}
-                  onDragStart={(e) => e.dataTransfer.setData("text/post", p.id)}
-                  title={p.tooltip}
-                >
-                  <span className="cal-icons">
-                    {p.platforms.map((pl) => <PlatformIcon key={pl} platform={pl} size={13} />)}
-                  </span>
-                  <b>{p.time}</b>
-                  <span className="cal-acc">{p.caption}</span>
-                </div>
-              ))}
+            {groupByTime(visible.filter((p) => p.day === d.key)).map(([time, items], gi) => (
+              // Посты одного часа — одной группой: заголовок «ЧЧ:ММ» и линия-разделитель между часами.
+              <div key={time} className={`cal-slot${gi ? " sep" : ""}`}>
+                <div className="cal-time">{time}</div>
+                {items.map((p) => (
+                  <div
+                    key={p.id}
+                    className={`cal-post s-${p.status}`}
+                    draggable={p.status === "scheduled"}
+                    onDragStart={(e) => e.dataTransfer.setData("text/post", p.id)}
+                    title={`${p.time} · ${p.tooltip}`}
+                  >
+                    <span className="cal-icons">
+                      {p.platforms.map((pl) => <PlatformIcon key={pl} platform={pl} size={13} />)}
+                    </span>
+                    <span className="cal-acc">{p.caption}</span>
+                  </div>
+                ))}
+              </div>
+            ))}
           </div>
         ))}
       </div>

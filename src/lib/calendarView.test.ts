@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { calendarHref, captionSnippet, filterPosts, shortChannelName, validAccount } from "./calendarView";
+import { calendarHref, captionSnippet, filterPosts, groupByTime, shortChannelName, validAccount } from "./calendarView";
 
 test("captionSnippet обрезает и схлопывает пробелы", () => {
   assert.equal(captionSnippet("  Привет\n мир  "), "Привет мир");
@@ -28,4 +28,9 @@ test("validAccount и calendarHref", () => {
   assert.equal(calendarHref(null, null), "/calendar");
   assert.equal(calendarHref("2026-12", "a b"), "/calendar?m=2026-12&account=a+b");
   assert.equal(calendarHref(null, "a"), "/calendar?account=a");
+});
+
+test("groupByTime: группы по времени по порядку, внутри — исходный порядок", () => {
+  const g = groupByTime([{ time: "17:00", id: "a" }, { time: "10:00", id: "b" }, { time: "17:00", id: "c" }]);
+  assert.deepEqual(g.map(([t, xs]) => [t, xs.map((x) => x.id)]), [["10:00", ["b"]], ["17:00", ["a", "c"]]]);
 });

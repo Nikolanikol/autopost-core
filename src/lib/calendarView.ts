@@ -28,3 +28,13 @@ export function calendarHref(month: string | null, account: string | null) {
   const qs = p.toString();
   return qs ? `/calendar?${qs}` : "/calendar";
 }
+
+/** Группирует посты дня по времени «ЧЧ:ММ» в порядке времени (для разделителей по часам в календаре). */
+export function groupByTime<T extends { time: string }>(posts: T[]): [string, T[]][] {
+  const groups = new Map<string, T[]>();
+  for (const p of [...posts].sort((a, b) => a.time.localeCompare(b.time))) {
+    const list = groups.get(p.time);
+    if (list) list.push(p); else groups.set(p.time, [p]);
+  }
+  return [...groups.entries()];
+}

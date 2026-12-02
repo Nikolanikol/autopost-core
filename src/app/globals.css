@@ -56,7 +56,10 @@ code.secret { display: block; padding: 10px; background: var(--chip); border-rad
 .cal-post .cal-icons { display: inline-flex; gap: 2px; flex: none; }
 .cal-post .cal-acc { overflow: hidden; text-overflow: ellipsis; min-width: 0; color: var(--text); opacity: .8; }
 .cal-post b { color: var(--text); font-weight: 600; }
-@media (max-width: 640px) { .cal-day { min-height: 72px; padding: 3px; } .cal-post { font-size: 10px; padding: 2px 3px; } .cal-acc { display: none; } }
+.cal-slot { display: flex; flex-direction: column; gap: 3px; }
+.cal-slot.sep { border-top: 1px solid var(--line); padding-top: 5px; margin-top: 3px; }
+.cal-time { font-size: 11px; font-weight: 700; letter-spacing: .3px; color: var(--muted); font-variant-numeric: tabular-nums; }
+@media (max-width: 640px) { .cal-day { min-height: 72px; padding: 3px; } .cal-post { font-size: 10px; padding: 2px 3px; } .cal-acc { display: none; } .cal-time { font-size: 10px; } }
 
 /* Медиатека и превью */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 12px; }
