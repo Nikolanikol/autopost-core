@@ -152,6 +152,7 @@ export async function createBufferPost(workspaceId: string, input: {
         ${assetsInput}
         ${metadataInput}
       }) {
+        __typename
         ... on PostActionSuccess { post { id dueAt status } }
         ... on MutationError { message }
         ... on InvalidInputError { message }
@@ -242,6 +243,7 @@ export async function rescheduleBufferPost(workspaceId: string, postId: string, 
         mode: customScheduled
         dueAt: ${graphQLString(at.toISOString())}
       }) {
+        __typename
         ... on PostActionSuccess { post { id dueAt status } }
         ... on MutationError { message }
         ... on InvalidInputError { message }
@@ -262,6 +264,7 @@ export async function deleteBufferPost(workspaceId: string, postId: string) {
   }>(workspaceId, `
     mutation DeleteBufferPost {
       deletePost(input: { id: ${graphQLString(postId)} }) {
+        __typename
         ... on DeletePostSuccess { id }
         ... on MutationError { message }
       }
