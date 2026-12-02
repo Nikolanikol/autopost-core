@@ -386,6 +386,7 @@ export function buildServer(ctx: ApiKeyContext) {
       youtube_title: z.string().max(100).optional().describe("Заголовок YouTube (до 100 знаков); иначе первая строка подписи"),
       youtube_privacy: z.enum(["public", "unlisted", "private"]).optional().describe("YouTube: по умолчанию public"),
       youtube_made_for_kids: z.boolean().optional().describe("YouTube: видео для детей (по умолчанию false)"),
+      youtube_category_id: z.string().regex(/^\d{1,3}$/).optional().describe("YouTube: id категории (например '2' — Autos & Vehicles); по умолчанию '22' — People & Blogs"),
       tiktok_title: z.string().optional().describe("TikTok: заголовок (необязательно)"),
       type: z.enum(["reel", "feed", "story"]).optional().describe("Instagram: по умолчанию видео → reel, фото → feed"),
       share_to_feed: z.boolean().optional().describe("Reels: показывать ещё и в ленте (по умолчанию да)"),
@@ -428,6 +429,7 @@ export function buildServer(ctx: ApiKeyContext) {
             youtubeTitle: a.youtube_title,
             youtubePrivacy: a.youtube_privacy,
             youtubeMadeForKids: a.youtube_made_for_kids,
+            youtubeCategoryId: a.youtube_category_id,
             tiktokTitle: a.tiktok_title,
             coverTimeSec: a.cover_time_sec,
             aiGenerated: a.ai_generated,
@@ -496,6 +498,10 @@ export function buildServer(ctx: ApiKeyContext) {
       let assets: { url: string; kind: "image" | "video" }[] = [];
       if (bufferChannels.length && (a.media_ids.length || a.media_urls.length)) assets = await prepareBufferAssets(brand.id, a.media_ids, a.media_urls);
       const plans = planFor(assets);
+      // Ошибка в любом канале Buffer — ничего не создаём, чтобы не получить пост в Instagram без пары в Buffer (сначала dry_run).
+      const blocked = plans.filter((p) => p.errors.length);
+      if (blocked.length)
+        throw new ToolError(`Пост не создан: ${blocked.map((p) => `${p.channel.service} «${p.channel.name}»: ${p.errors.join("; ")}`).join(" | ")}`);
 
       let direct: Awaited<ReturnType<typeof createPost>> | null = null;
       if (accs.length) {
