@@ -1,10 +1,12 @@
 import Link from "next/link";
 import { countComments, listComments, type CommentFilter } from "@/lib/comments";
 import { defaultWorkspaceId, q } from "@/lib/db";
+import { leadsByUsername, STAGES } from "@/lib/leads";
 import { workspaceTz } from "@/lib/slots";
 import { fmtIn } from "@/lib/tz";
 import { PAGE_SIZE, Pager, pageFrom } from "../Pager";
 import { hideCommentAction, ignoreCommentAction, replyCommentAction, syncCommentsAction, unhideCommentAction } from "./actions";
+import { leadFromCommentAction } from "../leads/actions";
 import { Area, Button, Check } from "@/components/ui";
 
 export const dynamic = "force-dynamic";
@@ -48,6 +50,7 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
   const totalRows = tabCount[tab];
   const pg = pageFrom(sp.p, totalRows);
   const rows = await listComments(acc.id, tab, PAGE_SIZE, pg.offset);
+  const leadMap = await leadsByUsername(ws, rows.map((c) => c.username));
 
   return (
     <>
@@ -83,6 +86,7 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
       )}
 
       {rows.map((c) => {
+        const lead = c.username ? leadMap.get(c.username.toLowerCase()) : undefined;
         const st = STATUS[c.status] ?? { label: c.status, cls: "" };
         const open = c.status === "new" || c.status === "failed";
         // Пропущенный можно передумать и всё-таки ответить — та же форма, без кнопки «Пропустить».
@@ -97,7 +101,21 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
                   <a href={c.media_permalink} target="_blank" rel="noreferrer" className="small"> · к публикации ↗</a>
                 )}
               </div>
-              <span className={`chip ${st.cls}`}>{st.label}{c.hidden && c.status !== "hidden" ? " · скрыт" : ""}</span>
+              <span className="row" style={{ gap: 6 }}>
+                {lead ? (
+                  <Link href={`/leads?${new URLSearchParams({ q: c.username ?? "", t: "all" })}`} className="chip" title="Этот человек уже в лидах">
+                    лид · {STAGES[lead.stage]}
+                  </Link>
+                ) : c.username && !c.hidden ? (
+                  <form action={leadFromCommentAction}>
+                    <input type="hidden" name="id" value={c.id} />
+                    <button className="chip" style={{ border: 0, cursor: "pointer", font: "inherit", fontSize: 12 }} title="Это заявка: завести лида">
+                      + в лиды
+                    </button>
+                  </form>
+                ) : null}
+                <span className={`chip ${st.cls}`}>{st.label}{c.hidden && c.status !== "hidden" ? " · скрыт" : ""}</span>
+              </span>
             </div>
             {c.parent_id && (
               <div className="small" style={{ marginTop: 8, paddingLeft: 10, borderLeft: "3px solid var(--line)" }}>

@@ -2,6 +2,7 @@
 // Отвечать можно только в течение 24 часов после последнего сообщения человека — дальше Instagram не даст.
 import { decrypt } from "./crypto";
 import { one, q } from "./db";
+import { leadFromConversation } from "./leads";
 import { publisherFor } from "@/publishers";
 
 export const REPLY_WINDOW_H = 24;
@@ -59,7 +60,7 @@ async function refreshConversation(conversationId: string) {
   const last = await one<any>("select direction, text, sent_at, attachments from ig_messages where conversation_id=$1 order by sent_at desc limit 1", [conversationId]);
   if (!last) return;
   const lastIn = await one<any>("select max(sent_at) as t from ig_messages where conversation_id=$1 and direction='in'", [conversationId]);
-  const conv = await one<any>("select status, last_message_at from ig_conversations where id=$1", [conversationId]);
+  const conv = await one<any>("select status, last_message_at, last_incoming_at from ig_conversations where id=$1", [conversationId]);
   const hasNewIncoming = last.direction === "in" && (!conv.last_message_at || new Date(last.sent_at) > new Date(conv.last_message_at));
   let status: string = last.direction === "out" ? "replied" : conv.status === "ignored" && !hasNewIncoming ? "ignored" : "new";
   const preview = last.text || (last.attachments?.length ? "[вложение]" : "");
@@ -67,6 +68,14 @@ async function refreshConversation(conversationId: string) {
     `update ig_conversations set status=$2, last_message_at=$3, last_incoming_at=$4, last_text=$5, updated_at=now() where id=$1`,
     [conversationId, status, last.sent_at, lastIn?.t ?? null, preview.slice(0, 300)]
   );
+  // Человек написал что-то новое (даже если мы уже успели ответить): лид создаётся или переходит в «диалог».
+  if (lastIn?.t && (!conv.last_incoming_at || new Date(lastIn.t) > new Date(conv.last_incoming_at))) {
+    try {
+      await leadFromConversation(conversationId);
+    } catch (e) {
+      console.error("lead from conversation", conversationId, (e as Error).message);
+    }
+  }
 }
 
 /** Вебхук: одно событие messaging. Реакции, прочтения и т. п. (без message) пропускаем. */

@@ -15,6 +15,7 @@ import {
   PersonIcon,
   PlusCircledIcon,
   RowsIcon,
+  TargetIcon,
 } from "@radix-ui/react-icons";
 import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
@@ -38,6 +39,7 @@ const GROUPS: { title: string; items: Item[] }[] = [
       { href: "/analytics", label: "Аналитика", icon: <BarChartIcon /> },
       { href: "/comments", label: "Комментарии", icon: <ChatBubbleIcon /> },
       { href: "/messages", label: "Сообщения", icon: <EnvelopeClosedIcon /> },
+      { href: "/leads", label: "Лиды", icon: <TargetIcon /> },
     ],
   },
   {

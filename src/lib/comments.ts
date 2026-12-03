@@ -3,6 +3,7 @@
 import { answeredAfter, threadAwaits, withMention, type OurThreadReply } from "./commentThreads";
 import { decrypt } from "./crypto";
 import { one, q } from "./db";
+import { leadFromComment } from "./leads";
 import { publisherFor } from "@/publishers";
 
 const AUTO_PER_HOUR = Number(process.env.COMMENT_AUTO_PER_HOUR) || 15;
@@ -153,6 +154,14 @@ export async function ingestComment(
       row.id, rule.id, rule.action === "hide" || rule.action === "dm" ? null : render(rule.reply_text, c),
       rule.action === "reply_dm" || rule.action === "dm" ? render(rule.dm_text, c) : null,
     ]);
+    // Кодовая фраза = заявка: заводим лид (правило «скрыть» и правило на любой комментарий «*» лидов не дают).
+    if (rule.action !== "hide" && !rule.keywords.some((k) => k.trim() === "*") && source !== "test") {
+      try {
+        await leadFromComment(row.id, rule.name);
+      } catch (e) {
+        console.error("lead from comment", row.id, (e as Error).message);
+      }
+    }
     if (rule.auto && source !== "test") await autoRun(acc, row.id, rule);
   }
   return { id: row.id, created: true, status };

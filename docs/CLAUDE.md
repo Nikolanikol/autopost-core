@@ -22,7 +22,7 @@ claude mcp add --transport http --scope user autopost https://post.dkmatrix.com/
 ```
 
 `--scope user` делает сервер доступным во всех проектах этого компьютера. Проверка: `claude mcp list` должен
-показать `autopost` со статусом подключения, а в сессии `/mcp` — список из 32 инструментов.
+показать `autopost` со статусом подключения, а в сессии `/mcp` — список из 38 инструментов.
 
 Отзыв доступа: Настройки → API-ключи → «Отозвать» (на компьютере ничего менять не нужно).
 
@@ -37,6 +37,7 @@ claude mcp add --transport http --scope user autopost https://post.dkmatrix.com/
 | Комментарии | `list_comments`, `reply_comment`, `hide_comment`, `ignore_comment`, `sync_comments` |
 | Личные сообщения | `list_conversations`, `get_conversation`, `reply_message`, `ignore_conversation`, `sync_messages` (ответить можно в течение 24 часов после сообщения человека) |
 | Правила автоответа | `list_comment_rules`, `create_comment_rule`, `update_comment_rule`, `delete_comment_rule` |
+| Лиды | `list_leads`, `create_lead`, `update_lead` (кодовая фраза и новое сообщение в директ заводят лида сами; бот и сайт — `POST /api/v1/leads`) |
 
 Почти везде есть параметр `brand` (название или часть названия, например `axis`) и `account` (`@ник`). Если брендов
 несколько, а `brand` не указан, Claude получит ошибку со списком — запись в чужой бренд случайно не произойдёт.

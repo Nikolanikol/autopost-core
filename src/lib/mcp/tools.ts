@@ -13,6 +13,10 @@ import { scheduleBufferPost } from "@/lib/bufferQueue";
 import { bufferRowKey, PENDING_NOTE, queueLimit } from "@/lib/bufferQueueRules";
 import { matchBufferChannels, planBufferChannel, type ChannelPlan } from "@/lib/bufferRules";
 import { one, q } from "@/lib/db";
+import {
+  CHANNELS, countLeads, FILTERS, findPersonal, getLead, listLeads, PLATFORMS, PRODUCTS, SEGMENTS, SOURCES, STAGES, updateLead, upsertLead,
+  type Channel, type LeadFilter, type Platform, type Product, type Segment, type Source, type Stage,
+} from "@/lib/leads";
 import { ignoreConversation, replyToConversation, replyWindow, syncMessages } from "@/lib/messages";
 import { probeUrl, registerMediaUrl } from "@/lib/media";
 import { cancelPost, createPost, getPost, reschedulePost, retryTarget, ValidationError } from "@/lib/posts";
@@ -95,7 +99,8 @@ const INSTRUCTIONS = `Сервис автопостинга и аналитик�
 5. Аналитика берётся из базы (обновляется раз в 3 часа); analytics_refresh запрашивай только если нужны свежие цифры.
 6. Не делай выводов по нулям: у новых аккаунтов (<100 подписчиков) Instagram не отдаёт часть метрик.
 7. Ошибки инструментов возвращаются текстом — прочти причину и исправь запрос, а не повторяй его вслепую.
-8. Площадки: Instagram публикуется напрямую (accounts), Threads, YouTube и TikTok — через каналы Buffer (buffer_channels; список — list_buffer_channels). У Threads отдельный короткий текст threads_text (лимит 500 байт UTF-8, кириллица занимает 2 байта на букву), у YouTube свой заголовок youtube_title (до 100 знаков), YouTube и TikTok требуют видео. В Buffer Free до 10 запланированных постов в очереди канала — смотри list_buffer_queue. Если места нет, create_post с ISO-временем не падает: пост получает статус pending и хранится в ядре, воркер досылает его в Buffer по мере освобождения места (просроченные становятся ошибкой); отменить — cancel_buffer_pending. Для дубля поста Instagram передай source_post_id. Комментарии и сообщения Threads, YouTube и TikTok через API недоступны (только Instagram). idempotency_key защищает и Buffer-only вызовы (повтор вернёт уже созданные записи).`;
+8. Площадки: Instagram публикуется напрямую (accounts), Threads, YouTube и TikTok — через каналы Buffer (buffer_channels; список — list_buffer_channels). У Threads отдельный короткий текст threads_text (лимит 500 байт UTF-8, кириллица занимает 2 байта на букву), у YouTube свой заголовок youtube_title (до 100 знаков), YouTube и TikTok требуют видео. В Buffer Free до 10 запланированных постов в очереди канала — смотри list_buffer_queue. Если места нет, create_post с ISO-временем не падает: пост получает статус pending и хранится в ядре, воркер досылает его в Buffer по мере освобождения места (просроченные становятся ошибкой); отменить — cancel_buffer_pending. Для дубля поста Instagram передай source_post_id. Комментарии и сообщения Threads, YouTube и TikTok через API недоступны (только Instagram). idempotency_key защищает и Buffer-only вызовы (повтор вернёт уже созданные записи).
+9. Лиды (list_leads, create_lead, update_lead) — кто обратился и на каком он этапе. Кодовая фраза в комментарии и новое сообщение в директ заводят лида сами; ответ человека в директе сам переводит «контакт» в «диалог». Остальные этапы, следующий шаг, срок и суммы ставь через update_lead. Паспорт, телефон, адрес и данные документов в лида не записывай.`;
 
 export function buildServer(ctx: ApiKeyContext) {
   const server = new McpServer({ name: "autopost-core", version: "1.0.0" }, { instructions: INSTRUCTIONS });
@@ -178,9 +183,11 @@ export function buildServer(ctx: ApiKeyContext) {
           where p.workspace_id=$1 and t.status='failed' and p.scheduled_at > now() - interval '7 days' order by p.scheduled_at desc limit 5`,
         [brand.id]
       );
+      const leads = await countLeads(brand.id);
       return {
         brand: { name: brand.name, id: brand.id, timezone: `${brand.timezone} (${tzLabel(brand.timezone)})` },
         now_local: fmtIn(new Date(), brand.timezone),
+        leads: { active: leads.tabs.active, overdue: leads.tabs.overdue, by_stage: leads.stages },
         accounts: accounts.map((a) => ({ ...a, username: "@" + a.username })),
         posts_by_status: Object.fromEntries(counts.map((c) => [c.status, c.n])),
         upcoming: upcoming.map((p) => ({ ...p, scheduled_at: when(p.scheduled_at, brand.timezone) })),
@@ -972,6 +979,157 @@ export function buildServer(ctx: ApiKeyContext) {
     if (r.length === 0) throw new ToolError("Правило не найдено в этом бренде");
     return { deleted: true };
   });
+
+  /* ── Лиды ── */
+
+  const enumOf = <T extends Record<string, string>>(m: T) => z.enum(Object.keys(m) as [keyof T & string, ...(keyof T & string)[]]);
+  const legend = (m: Record<string, string>) => Object.entries(m).map(([k, v]) => `${k} — ${v}`).join(", ");
+  const leadOut = (l: any, tz: string) => ({
+    id: l.id,
+    who: l.username ? (l.channel === "instagram" || l.channel === "telegram" ? "@" + l.username : l.username) : l.display_name ?? "?",
+    display_name: l.username ? l.display_name ?? undefined : undefined,
+    channel: CHANNELS[l.channel as Channel],
+    platform: PLATFORMS[l.platform as Platform],
+    source: SOURCES[l.source as Source] + (l.source_label ? ` (${l.source_label})` : "") + (l.code_phrase ? `: «${l.code_phrase}»` : ""),
+    video: l.media_permalink ?? undefined,
+    segment: l.segment ? SEGMENTS[l.segment as Segment] : undefined,
+    wants: l.wants ?? undefined,
+    stage: `${l.stage} — ${STAGES[l.stage as Stage]}`,
+    next_step: l.next_step ?? undefined,
+    due_on: l.due_on ?? undefined,
+    product: l.product ? PRODUCTS[l.product as Product] : undefined,
+    deal_amount_rub: l.deal_amount ?? undefined,
+    revenue_rub: l.revenue ?? undefined,
+    notes: l.notes ?? undefined,
+    conversation_id: l.conversation_id ?? undefined,
+    conversation_status: l.conversation_status ?? undefined,
+    reply_window: l.conversation_id && l.last_incoming_at !== undefined ? replyWindow(l.last_incoming_at) : undefined,
+    comment_id: l.comment_id ?? undefined,
+    created_at: when(l.created_at, tz)?.local,
+    updated_at: when(l.updated_at, tz)?.local,
+  });
+  const noPersonal = (...texts: (string | null | undefined)[]) => {
+    // Лиды видят все, у кого есть доступ к бренду: телефоны, номера документов и e-mail сюда не пишем.
+    const hit = findPersonal(...texts);
+    if (hit === "email") throw new ToolError("Похоже на e-mail: такие данные в лида не записываем.");
+    if (hit) throw new ToolError("Похоже на номер телефона или документа: такие данные в лида не записываем.");
+  };
+
+  tool(
+    "list_leads",
+    `Лиды бренда: кто обратился, откуда, этап, следующий шаг и срок. filter: ${(Object.keys(FILTERS) as LeadFilter[]).map((k) => `${k} — ${FILTERS[k].label}`).join(", ")}. Можно искать по нику (search). В ответе также счётчики по вкладкам и этапам.`,
+    {
+      brand: brandArg,
+      filter: z.enum(Object.keys(FILTERS) as [LeadFilter, ...LeadFilter[]]).default("active"),
+      search: z.string().optional().describe("Ник или часть ника, имени, «что хочет», заметок"),
+      limit: z.number().int().min(1).max(100).default(30),
+      offset: z.number().int().min(0).default(0),
+    },
+    { readOnly: true },
+    async ({ brand: b, filter, search, limit, offset }) => {
+      const brand = await pickBrand(ctx, b);
+      const counts = await countLeads(brand.id);
+      const rows = await listLeads(brand.id, search ? "all" : filter, limit, offset, search);
+      return {
+        today: counts.today,
+        tabs: Object.fromEntries((Object.keys(FILTERS) as LeadFilter[]).map((k) => [k, `${FILTERS[k].label}: ${counts.tabs[k]}`])),
+        by_stage: counts.stages,
+        count: rows.length,
+        leads: rows.map((l) => leadOut(l, brand.timezone)),
+      };
+    }
+  );
+
+  const leadFields = {
+    username: z.string().max(100).optional().describe("Ник без @ (Instagram или Telegram). По нику и каналу человек узнаётся повторно"),
+    display_name: z.string().max(100).optional().describe("Если ника нет: имя или описание («покупатель отчёта»)"),
+    channel: enumOf(CHANNELS).optional().describe(`Где общаемся: ${legend(CHANNELS)}`),
+    platform: enumOf(PLATFORMS).optional().describe(`С какой площадки пришёл: ${legend(PLATFORMS)}`),
+    source_label: z.string().max(80).optional().describe("Метка ссылки (ig, tt, tg_pamyatka) или пояснение"),
+    media_permalink: z.string().url().optional().describe("Ролик, под которым пришёл"),
+    code_phrase: z.string().max(80).optional(),
+    segment: enumOf(SEGMENTS).optional().describe(legend(SEGMENTS)),
+    wants: z.string().max(500).optional().describe("Что хочет, своими словами (без личных данных)"),
+    stage: enumOf(STAGES).optional().describe(legend(STAGES)),
+    next_step: z.string().max(300).optional(),
+    due_on: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("Срок следующего шага, YYYY-MM-DD (дата бренда)"),
+    product: enumOf(PRODUCTS).optional().describe(legend(PRODUCTS)),
+    deal_amount: z.number().nonnegative().optional().describe("Сумма сделки, ₽"),
+    revenue: z.number().nonnegative().optional().describe("Доход AXIS, ₽"),
+    notes: z.string().max(2000).optional(),
+  };
+
+  tool(
+    "create_lead",
+    "Завести лида вручную (или из бота, таблицы, звонка). Если человек с таким ником в этом канале уже есть, новый не создаётся: у существующего дополняются пустые поля. Личные данные (телефон, паспорт, e-mail, данные документов) не записывай.",
+    {
+      brand: brandArg,
+      ...leadFields,
+      source: enumOf(SOURCES).default("manual").describe(legend(SOURCES)),
+      conversation_id: z.string().uuid().optional().describe("Диалог в директе (id из list_conversations)"),
+      comment_id: z.string().uuid().optional().describe("Комментарий (id из list_comments)"),
+      external_ref: z.string().max(120).optional().describe("id заявки во внешней системе: повтор с тем же id не создаст дубль"),
+    },
+    { idempotent: true },
+    async ({ brand: b, ...a }) => {
+      const brand = await pickBrand(ctx, b);
+      if (!a.username?.trim() && !a.display_name?.trim() && !a.conversation_id && !a.external_ref) {
+        throw new ToolError("Нужен ник (username), имя (display_name), диалог или id внешней заявки");
+      }
+      noPersonal(a.wants, a.notes, a.next_step, a.display_name);
+      let accountId: string | null = null;
+      if (a.conversation_id) {
+        const c = await ownConversation(brand, a.conversation_id);
+        accountId = c.account_id;
+        a.username ??= c.participant_username ?? undefined;
+      }
+      if (a.comment_id) {
+        const k = await one<any>(
+          "select c.account_id, c.username, c.media_permalink from ig_comments c join social_accounts s on s.id=c.account_id where c.id=$1 and s.workspace_id=$2",
+          [a.comment_id, brand.id]
+        );
+        if (!k) throw new ToolError("Комментарий не найден в этом бренде");
+        accountId ??= k.account_id;
+        a.username ??= k.username ?? undefined;
+        a.media_permalink ??= k.media_permalink ?? undefined;
+      }
+      const { lead, created } = await upsertLead(brand.id, { ...a, account_id: accountId });
+      // Для существующего лида upsert не трогает этап, шаг и суммы — если их передали явно, применяем.
+      let out = lead;
+      if (!created) {
+        const patch = Object.fromEntries(
+          (["stage", "next_step", "due_on", "deal_amount", "revenue", "notes"] as const).filter((k) => a[k] !== undefined).map((k) => [k, a[k]])
+        );
+        if (Object.keys(patch).length) out = await updateLead(brand.id, lead.id, patch);
+      }
+      return { created, lead: leadOut(out, brand.timezone) };
+    }
+  );
+
+  tool(
+    "update_lead",
+    "Изменить лида: этап, следующий шаг и срок, продукт, суммы, заметки и т. д. Передавай только то, что меняешь; null очищает поле. Смена этапа пишется в историю лида.",
+    {
+      brand: brandArg,
+      lead_id: z.string().uuid().describe("id из list_leads"),
+      ...Object.fromEntries(Object.entries(leadFields).map(([k, v]) => [k, (v as z.ZodOptional<z.ZodTypeAny>).unwrap().nullable().optional()])) as {
+        [K in keyof typeof leadFields]: z.ZodOptional<z.ZodNullable<ReturnType<(typeof leadFields)[K]["unwrap"]>>>;
+      },
+    },
+    { idempotent: true },
+    async ({ brand: b, lead_id, ...patch }) => {
+      const brand = await pickBrand(ctx, b);
+      if (!(await getLead(brand.id, lead_id))) throw new ToolError("Лид не найден в этом бренде (нужен id из list_leads)");
+      noPersonal(patch.wants, patch.notes, patch.next_step, patch.display_name);
+      const clean = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
+      if (!Object.keys(clean).length) throw new ToolError("Нечего менять: передай хотя бы одно поле");
+      try {
+        return { lead: leadOut(await updateLead(brand.id, lead_id, clean), brand.timezone) };
+      } catch (e) {
+        throw new ToolError((e as Error).message);
+      }
+    }
+  );
 
   return server;
 }

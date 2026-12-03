@@ -1,10 +1,12 @@
 import Link from "next/link";
 import { defaultWorkspaceId, q } from "@/lib/db";
+import { leadsByUsername, STAGES } from "@/lib/leads";
 import { replyWindow } from "@/lib/messages";
 import { workspaceTz } from "@/lib/slots";
 import { fmtIn } from "@/lib/tz";
 import { PAGE_SIZE, Pager, pageFrom } from "../Pager";
 import { ignoreConversationAction, replyMessageAction, syncMessagesAction } from "./actions";
+import { leadFromConversationAction } from "../leads/actions";
 import { Area, Button } from "@/components/ui";
 
 export const dynamic = "force-dynamic";
@@ -67,6 +69,8 @@ export default async function MessagesPage({ searchParams }: { searchParams: Pro
       )
     : [];
 
+  const leadMap = await leadsByUsername(ws, rows.map((r: any) => r.participant_username));
+
   return (
     <>
       <div className="row" style={{ justifyContent: "space-between" }}>
@@ -108,6 +112,7 @@ export default async function MessagesPage({ searchParams }: { searchParams: Pro
         const st = STATUS[c.status] ?? { label: c.status, cls: "" };
         const w = replyWindow(c.last_incoming_at);
         const thread = msgs.filter((m: any) => m.conversation_id === c.id);
+        const lead = c.participant_username ? leadMap.get(String(c.participant_username).toLowerCase()) : undefined;
         return (
           <div key={c.id} className="card">
             <div className="row" style={{ justifyContent: "space-between", gap: 8 }}>
@@ -115,7 +120,21 @@ export default async function MessagesPage({ searchParams }: { searchParams: Pro
                 <b>@{c.participant_username ?? "?"}</b>
                 <span className="muted small"> · {c.last_message_at ? fmtIn(c.last_message_at, tz) : ""}</span>
               </div>
-              <span className={`chip ${st.cls}`}>{st.label}</span>
+              <span className="row" style={{ gap: 6 }}>
+                {lead ? (
+                  <Link href={`/leads?${new URLSearchParams({ q: c.participant_username ?? "", t: "all" })}`} className="chip" title="Этот человек уже в лидах">
+                    лид · {STAGES[lead.stage]}
+                  </Link>
+                ) : (
+                  <form action={leadFromConversationAction}>
+                    <input type="hidden" name="id" value={c.id} />
+                    <button className="chip" style={{ border: 0, cursor: "pointer", font: "inherit", fontSize: 12 }} title="Завести лида по этому диалогу">
+                      + в лиды
+                    </button>
+                  </form>
+                )}
+                <span className={`chip ${st.cls}`}>{st.label}</span>
+              </span>
             </div>
 
             <div style={{ margin: "8px 0", display: "grid", gap: 6 }}>
