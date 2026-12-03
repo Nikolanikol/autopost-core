@@ -10,6 +10,7 @@ import { collectMetrics } from "@/lib/metrics";
 import { syncComments } from "@/lib/comments";
 import { syncMessages } from "@/lib/messages";
 import { topUpBufferQueues } from "@/lib/bufferQueue";
+import { startAutoreply } from "@/lib/autoreply";
 import { publisherFor, PlatformError, type MediaItem, type PublishContext } from "@/publishers";
 
 const POLL_INTERVAL_S = 10;
@@ -260,12 +261,16 @@ const runBufferQueue = async () => {
 setTimeout(runBufferQueue, 150_000);
 const bufferQueueTimer = setInterval(runBufferQueue, BUFFER_QUEUE_INTERVAL_MIN * 60_000);
 
+// Автоответчик на личные сообщения (Claude API): выключен, пока нет AUTOREPLY_ENABLED=1 и ANTHROPIC_API_KEY.
+const autoreplyTimer = startAutoreply();
+
 const shutdown = async () => {
   console.log("останавливаюсь…");
   clearInterval(metricsTimer);
   clearInterval(commentsTimer);
   clearInterval(messagesTimer);
   clearInterval(bufferQueueTimer);
+  clearInterval(autoreplyTimer);
   await boss.stop({ graceful: true, timeout: 30_000 });
   await pool.end();
   process.exit(0);

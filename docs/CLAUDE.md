@@ -36,6 +36,8 @@ claude mcp add --transport http --scope user autopost https://post.dkmatrix.com/
 | Аналитика | `analytics_summary`, `analytics_top_posts`, `analytics_audience`, `analytics_online_hours`, `analytics_refresh` |
 | Комментарии | `list_comments`, `reply_comment`, `hide_comment`, `ignore_comment`, `sync_comments` |
 | Личные сообщения | `list_conversations`, `get_conversation`, `reply_message`, `ignore_conversation`, `sync_messages` (ответить можно в течение 24 часов после сообщения человека) |
+
+**Автоответчик на личные сообщения** (`src/lib/autoreply/`, работает в worker): сам читает диалоги, где последнее слово за клиентом, просит Claude (Messages API, `claude-opus-5-5`) подготовить ответ и отправляет. Цену «под ключ до Владивостока» модель берёт только из инструмента `calc_price` (порт `raschet-avto/calc.py`); сумма в тексте, которой нет в расчётах, и проценты возврата НДС блокируются, диалог уходит человеку. Спорное (договор, скидка, жалоба, авто старше 5 лет или мощнее 160 л.с., подбор объявлений) передаётся в Telegram. Журнал: таблица `ig_autoreply_log`. Включение и переменные: `.env.example` (`AUTOREPLY_*`, `ANTHROPIC_API_KEY`, курсы `RATE_*`). Каталог `office.kmotors.shop` автоответчику недоступен (Cloudflare), реальные объявления он не подбирает.
 | Правила автоответа | `list_comment_rules`, `create_comment_rule`, `update_comment_rule`, `delete_comment_rule` |
 
 Почти везде есть параметр `brand` (название или часть названия, например `axis`) и `account` (`@ник`). Если брендов

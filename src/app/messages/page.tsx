@@ -67,6 +67,15 @@ export default async function MessagesPage({ searchParams }: { searchParams: Pro
       )
     : [];
 
+  // Что сделал автоответчик с последним сообщением диалога (если включён).
+  const ar = ids.length
+    ? await q<any>(
+        `select distinct on (conversation_id) conversation_id, decision, reason, sent from ig_autoreply_log
+          where conversation_id = any($1::uuid[]) and decision <> 'processing' order by conversation_id, created_at desc`,
+        [ids]
+      )
+    : [];
+
   return (
     <>
       <div className="row" style={{ justifyContent: "space-between" }}>
@@ -145,6 +154,13 @@ export default async function MessagesPage({ searchParams }: { searchParams: Pro
             </div>
 
             {c.last_error && <div className="err">{c.last_error}</div>}
+            {(() => {
+              const a = ar.find((x: any) => x.conversation_id === c.id);
+              if (!a || c.status !== "new") return null;
+              if (a.decision === "handoff") return <div className="small" style={{ marginTop: 6 }}>🙋 Автоответчик передал вам: {a.reason}</div>;
+              if (a.decision === "error") return <div className="err">Автоответчик: {a.reason}</div>;
+              return null;
+            })()}
 
             {c.status === "new" || c.status === "replied" ? (
               w.open ? (

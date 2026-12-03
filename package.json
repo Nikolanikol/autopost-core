@@ -14,9 +14,11 @@
     "seed:ig": "tsx --env-file=.env scripts/seed-ig-account.ts",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test 'src/**/*.test.ts'",
-    "ig:check": "node --env-file=.env ig-test.mjs check"
+    "ig:check": "node --env-file=.env ig-test.mjs check",
+    "bridge": "tsx --env-file=.env scripts/autoreply-bridge.ts"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@radix-ui/react-icons": "^1.3.2",
     "@radix-ui/themes": "^3.3.0",
