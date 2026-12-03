@@ -337,11 +337,16 @@ export async function syncComments(accountId: string) {
 
 /* ── Выдача: MCP list_comments и страница «Комментарии» ── */
 
-export type CommentFilter = "new" | "done" | "all";
+export type CommentFilter = "new" | "done" | "all" | "ignored";
+/** Комментарий написан самим аккаунтом (наши ответы тоже лежат в ig_comments со статусом «ignored»). */
+const OWN_SQL = `exists (select 1 from social_accounts o where o.id = c.account_id
+                   and (lower(c.username) = lower(o.username) or c.from_id = o.external_id))`;
 const FILTER_SQL: Record<CommentFilter, string> = {
   new: "c.status in ('new','failed')",
   done: "c.status in ('replied','hidden')",
   all: "c.status <> 'ignored'",
+  // Пропущенные вручную и чужие ответы в ветках без нас — на них можно ответить по id, как на новые.
+  ignored: `c.status = 'ignored' and not ${OWN_SQL}`,
 };
 
 export type ListedComment = CommentRow & {
@@ -397,9 +402,10 @@ export async function countComments(accountId: string): Promise<Record<CommentFi
   const r = await one<Record<CommentFilter, number>>(
     `select count(*) filter (where ${FILTER_SQL.new})::int as "new",
             count(*) filter (where ${FILTER_SQL.done})::int as "done",
-            count(*) filter (where ${FILTER_SQL.all})::int as "all"
+            count(*) filter (where ${FILTER_SQL.all})::int as "all",
+            count(*) filter (where ${FILTER_SQL.ignored})::int as "ignored"
        from ig_comments c where c.account_id = $1`,
     [accountId]
   );
-  return r ?? { new: 0, done: 0, all: 0 };
+  return r ?? { new: 0, done: 0, all: 0, ignored: 0 };
 }

@@ -20,6 +20,7 @@ const TABS: Record<CommentFilter, { label: string }> = {
   new: { label: "Новые" },
   done: { label: "Обработанные" },
   all: { label: "Все" },
+  ignored: { label: "Пропущенные" },
 };
 const ACTION_LABEL: Record<string, string> = { reply: "ответ", reply_dm: "ответ + личное сообщение", dm: "личное сообщение", hide: "скрыть" };
 
@@ -84,6 +85,8 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
       {rows.map((c) => {
         const st = STATUS[c.status] ?? { label: c.status, cls: "" };
         const open = c.status === "new" || c.status === "failed";
+        // Пропущенный можно передумать и всё-таки ответить — та же форма, без кнопки «Пропустить».
+        const skipped = c.status === "ignored" && !c.hidden;
         return (
           <div key={c.id} className="card">
             <div className="row" style={{ justifyContent: "space-between", gap: 8 }}>
@@ -127,7 +130,7 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
             )}
             {!c.reply_text && c.dm_sent_at && <div className="small muted" style={{ marginTop: 8 }}>Личное сообщение отправлено</div>}
 
-            {open ? (
+            {open || skipped ? (
               <form action={replyCommentAction} style={{ marginTop: 10 }}>
                 <input type="hidden" name="id" value={c.id} />
                 <Area
@@ -141,7 +144,7 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
                 <div className="row" style={{ gap: 8, marginTop: 8 }}>
                   <Button>Отправить</Button>
                   <Button className="ghost" formAction={hideCommentAction}>Скрыть</Button>
-                  <Button className="ghost" formAction={ignoreCommentAction}>Пропустить</Button>
+                  {open && <Button className="ghost" formAction={ignoreCommentAction}>Пропустить</Button>}
                 </div>
               </form>
             ) : c.hidden ? (

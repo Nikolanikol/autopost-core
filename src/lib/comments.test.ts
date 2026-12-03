@@ -192,4 +192,18 @@ describe("ответы в ветках в базе", { skip: ADMIN_URL ? false :
     await mod.syncComments(accountId);
     assert.equal((await row("C4-DIMA")).status, "ignored");
   });
+
+  it("вкладка «пропущенные»: чужие пропущенные без наших ответов, на них можно ответить", async () => {
+    const list = await mod.listComments(accountId, "ignored", 50);
+    const ids = list.map((c) => c.external_id).sort();
+    assert.deepEqual(ids, ["C2-MASHA", "C3-SERG", "C4-DIMA"], "свои комментарии и ответы в выдачу не попадают");
+    assert.equal((await mod.countComments(accountId)).ignored, 3);
+    assert.ok(!(await mod.listComments(accountId, "all", 50)).some((c) => c.external_id === "C4-DIMA"), "в «Все» пропущенных по-прежнему нет");
+
+    const res = await mod.perform((await row("C4-DIMA")).id, { reply: "По гибриду считаем по документам" });
+    assert.deepEqual(res.errors, []);
+    assert.deepEqual(sent.at(-1), { target: "C4", text: "@dima По гибриду считаем по документам" });
+    assert.equal((await row("C4-DIMA")).status, "replied");
+    assert.equal((await mod.countComments(accountId)).ignored, 2);
+  });
 });
