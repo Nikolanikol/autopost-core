@@ -2,7 +2,9 @@
 
 Своё ядро автопостинга: очередь публикаций, интерфейс и API для генераторов контента.
 Сейчас: **Instagram (фото, Reels, истории)**, календарь, слоты расписания, медиатека с загрузкой,
-шаблоны, уведомления в Telegram и вебхуки. Проект и этапы — [docs/DESIGN.md](docs/DESIGN.md).
+шаблоны, уведомления в Telegram и вебхуки; Threads, YouTube и TikTok — через Buffer; комментарии,
+личные сообщения и раздел «Лиды» (CRM AXIS, [docs/LEADS.md](docs/LEADS.md)). Проект и этапы —
+[docs/DESIGN.md](docs/DESIGN.md), что и зачем менялось — [docs/CHANGELOG.md](docs/CHANGELOG.md).
 
 ## Запуск локально
 
@@ -38,7 +40,7 @@ db/migrations/        SQL-схема
 
 ## API v1
 
-> Для управления через Claude есть MCP-сервер `/api/mcp` (32 инструмента, все бренды одним ключом) — см. [docs/CLAUDE.md](docs/CLAUDE.md).
+> Для управления через Claude есть MCP-сервер `/api/mcp` (38 инструментов, все бренды одним ключом) — см. [docs/CLAUDE.md](docs/CLAUDE.md).
 
 Ключ создаётся в интерфейсе: **Настройки → API-ключи**. Заголовок: `Authorization: Bearer ak_…`.
 
@@ -53,6 +55,7 @@ db/migrations/        SQL-схема
 | DELETE | `/api/v1/posts/:id` | отменить неопубликованные цели |
 | GET | `/api/v1/buffer/channels` | список каналов подключённой организации Buffer |
 | POST | `/api/v1/buffer/posts` | один пост сразу в очереди выбранных Threads, YouTube и TikTok каналов Buffer |
+| POST | `/api/v1/leads` | заявка бота или сайта → лид; повтор с тем же `external_ref` дубля не создаёт ([docs/LEADS.md](docs/LEADS.md)) |
 
 Buffer подключается в интерфейсе **Каналы** с персональным API key; сервер также может получить ключ
 из `BUFFER_API_KEY`. Threads, YouTube и TikTok работают через Buffer. Один запрос `/api/v1/posts`
