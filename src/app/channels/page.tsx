@@ -19,7 +19,8 @@ export default async function ChannelsPage() {
   let error: string | null = null;
   if (hasKey) {
     try {
-      ({ organizations, channels } = await listBufferChannels(ws));
+      // Здесь проверяют только что подключённые каналы — данные не старше 2 минут (в остальных местах кэш 15 минут).
+      ({ organizations, channels } = await listBufferChannels(ws, undefined, { maxAgeMs: 2 * 60_000 }));
     } catch (e) {
       error = e instanceof BufferApiError ? e.message : "Не удалось загрузить каналы Buffer";
     }

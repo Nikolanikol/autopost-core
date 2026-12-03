@@ -1,6 +1,7 @@
 // Единая отправка в Buffer с отложенной очередью: если в очереди канала нет места (Free: 10),
 // пост хранится в buffer_posts со status='pending', а воркер досылает его позже.
-import { BufferApiError, createBufferPost, hasBufferApiKey, listBufferChannels, listBufferScheduledPosts, type BufferPostAsset, type BufferPostSchedule } from "./bufferApi";
+import { BufferApiError, BufferRateLimitError, createBufferPost, hasBufferApiKey, listBufferChannels, listBufferScheduledPosts, type BufferPostAsset, type BufferPostSchedule } from "./bufferApi";
+import { nextQueueCheck } from "./bufferLimits";
 import type { BufferMetadata } from "./bufferRules";
 import { bufferRowKey, decideSend, EXPIRED_MESSAGE, isLimitError, pickPending, queueLimit } from "./bufferQueueRules";
 import { one, q } from "./db";
@@ -95,7 +96,8 @@ export async function scheduleBufferPost(workspaceId: string, input: {
     return { row, status: "sent", reused: false };
   } catch (e) {
     const message = (e as Error).message;
-    if (timed && isLimitError(message)) {
+    // Нет места в очереди канала или исчерпан лимит запросов Buffer: пост ждёт, воркер дошлёт позже.
+    if (timed && (isLimitError(message) || e instanceof BufferRateLimitError)) {
       await finish({ error: message });
       return { row, status: "pending", reused: false };
     }
@@ -137,34 +139,59 @@ export async function scheduleBufferPostsForChannels(workspaceId: string, input:
 
 const MAX_SEND_ATTEMPTS = 3;
 
+/**
+ * Когда снова спрашивать Buffer об очереди канала (`${workspace}:${channel}` → мс). Место освобождается, когда выходит
+ * ближайший запланированный пост, поэтому раньше этого Buffer не трогаем (раньше проверка шла каждые 5 минут —
+ * около 860 запросов в сутки при лимите 600). После перезапуска воркера — одна проверка сразу.
+ */
+const nextCheckAt = new Map<string, number>();
+
 /** Проход воркера: досылает pending в Buffer по мере освобождения мест, просроченные помечает ошибкой и уведомляет. */
 export async function topUpBufferQueues(now = new Date()) {
   const workspaces = await q<{ workspace_id: string }>("select distinct workspace_id from buffer_posts where status='pending'");
   const summary = { sent: 0, expired: 0, failed: 0, waiting: 0 };
+  const nowMs = now.getTime();
   for (const { workspace_id: ws } of workspaces) {
     try {
       if (!(await hasBufferApiKey(ws))) continue;
       // Строки моложе 2 минут может ещё отправлять сам вызов create_post.
       const rows = await q<BufferRow>("select * from buffer_posts where workspace_id=$1 and status='pending' and created_at < now() - interval '2 minutes' order by due_at, created_at", [ws]);
       if (!rows.length) continue;
-      let names = new Map<string, string>();
-      try {
-        names = new Map((await listBufferChannels(ws)).channels.map((c) => [c.id, c.displayName || c.name]));
-      } catch { /* имена нужны только для уведомлений */ }
+      // Имена каналов нужны только для уведомлений — берём из кэша и только когда понадобятся.
+      let names: Map<string, string> | null = null;
+      const nameOf = async (channelId: string) => {
+        if (!names) {
+          try {
+            names = new Map((await listBufferChannels(ws)).channels.map((c) => [c.id, c.displayName || c.name]));
+          } catch {
+            names = new Map();
+          }
+        }
+        return names.get(channelId) ?? channelId;
+      };
       const fail = async (r: BufferRow, error: string) => {
         await q("update buffer_posts set status='failed', error=$2, attempts=attempts+1 where id=$1 and status='pending'", [r.id, error]);
-        await emit(ws, "post.failed", { platform: r.service, username: names.get(r.channel_id) ?? r.channel_id, error }).catch((e) => console.error("[buffer queue notify]", e?.message ?? e));
+        await emit(ws, "post.failed", { platform: r.service, username: await nameOf(r.channel_id), error }).catch((e) => console.error("[buffer queue notify]", e?.message ?? e));
       };
 
       const channelIds = [...new Set(rows.map((r) => r.channel_id))];
+      const checkKey = (id: string) => `${ws}:${id}`;
+      const due = channelIds.filter((id) => (nextCheckAt.get(checkKey(id)) ?? 0) <= nowMs);
       const free: Record<string, number> = {};
       const limit = queueLimit();
       let scheduled: Awaited<ReturnType<typeof listBufferScheduledPosts>> | null = null;
-      try {
-        scheduled = await listBufferScheduledPosts(ws, channelIds);
-      } catch (e) {
-        console.error(`📤 Buffer ${ws}: не удалось получить очередь: ${(e as Error).message}`);
+      if (due.length) {
+        try {
+          // Свежие данные (не старше минуты) и без подстановки старых: по ним решаем, сколько мест свободно.
+          // Один запрос приносит все каналы — дальше данные используем для каждого канала с pending, а не только для due.
+          scheduled = await listBufferScheduledPosts(ws, channelIds, { maxAgeMs: 60_000, allowStale: false });
+        } catch (e) {
+          const retryAt = e instanceof BufferRateLimitError ? e.until.getTime() : nowMs + 15 * 60_000;
+          for (const id of channelIds) nextCheckAt.set(checkKey(id), retryAt);
+          console.error(`📤 Buffer ${ws}: не удалось получить очередь: ${(e as Error).message}`);
+        }
       }
+      // Если сейчас не проверяли, каналы считаем полными: отправлять нечего, но просроченные отметим.
       for (const id of channelIds) free[id] = scheduled ? Math.max(0, limit - scheduled.filter((p) => p.channelId === id).length) : 0;
 
       const { send, expired } = pickPending(rows, free, now);
@@ -174,7 +201,10 @@ export async function topUpBufferQueues(now = new Date()) {
         console.log(`📤 Buffer ${r.service} ${r.channel_id}: пост ${r.id} просрочен`);
       }
       const blocked = new Set<string>();
+      const sentDue = new Map<string, number[]>();
+      let rateLimited = false;
       for (const r of send) {
+        if (rateLimited) break;
         if (blocked.has(r.channel_id)) continue;
         const row = rows.find((x) => x.id === r.id)!;
         try {
@@ -182,11 +212,17 @@ export async function topUpBufferQueues(now = new Date()) {
             channelId: row.channel_id, text: row.text, assets: row.assets, schedule: { at: new Date(row.due_at).toISOString() }, metadata: row.metadata ?? undefined,
           });
           await q("update buffer_posts set status='sent', buffer_post_id=$2, error=null, attempts=attempts+1, sent_at=now() where id=$1 and status='pending'", [row.id, post.id]);
+          sentDue.set(row.channel_id, [...(sentDue.get(row.channel_id) ?? []), new Date(row.due_at).getTime()]);
           summary.sent++;
           console.log(`📤 Buffer ${row.service} ${row.channel_id}: отправлен пост ${row.id} → ${post.id}`);
         } catch (e) {
           const message = (e as Error).message;
-          if (isLimitError(message)) {
+          if (e instanceof BufferRateLimitError) {
+            // Лимит запросов, а не ошибка поста: попытку не засчитываем, ждём, пока Buffer разрешит.
+            rateLimited = true;
+            for (const id of channelIds) nextCheckAt.set(checkKey(id), e.until.getTime());
+            await q("update buffer_posts set error=$2 where id=$1", [row.id, message]);
+          } else if (isLimitError(message)) {
             blocked.add(row.channel_id);
             await q("update buffer_posts set error=$2 where id=$1", [row.id, message]);
           } else if (row.attempts + 1 >= MAX_SEND_ATTEMPTS) {
@@ -196,6 +232,16 @@ export async function topUpBufferQueues(now = new Date()) {
             await q("update buffer_posts set error=$2, attempts=attempts+1 where id=$1", [row.id, message]);
           }
           console.error(`📤 Buffer ${row.service} ${row.channel_id}: пост ${row.id}: ${message}`);
+        }
+      }
+      // Следующая проверка каждого канала — когда в нём выйдет ближайший пост.
+      if (scheduled && !rateLimited) {
+        for (const id of channelIds) {
+          const dues = [
+            ...scheduled.filter((p) => p.channelId === id && p.dueAt).map((p) => Date.parse(p.dueAt!)),
+            ...(sentDue.get(id) ?? []),
+          ].filter(Number.isFinite);
+          nextCheckAt.set(checkKey(id), nextQueueCheck(dues, nowMs));
         }
       }
       summary.waiting += rows.length - send.length - expired.length;

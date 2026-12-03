@@ -8,7 +8,7 @@ import { defaultWorkspaceId, one, q } from "@/lib/db";
 import { registerUpload } from "@/lib/media";
 import { emit, getTelegram, sendTelegram, type EventName } from "@/lib/notify";
 import { cancelPost, createPost, reschedulePost, retryTarget, ValidationError } from "@/lib/posts";
-import { BufferApiError, createBufferPost, listBufferChannels, rescheduleBufferPost } from "@/lib/bufferApi";
+import { BufferApiError, clearBufferCache, createBufferPost, listBufferChannels, rescheduleBufferPost } from "@/lib/bufferApi";
 import { nextFreeSlot, workspaceTz } from "@/lib/slots";
 import { fmtIn, normalizeTz, tzLabel } from "@/lib/tz";
 
@@ -156,6 +156,7 @@ export async function saveBufferConnectionAction(_: FormState, fd: FormData): Pr
   const ws = await defaultWorkspaceId();
   if (fd.get("disconnect") === "1") {
     await q("update workspaces set settings = settings - 'buffer' where id=$1", [ws]);
+    await clearBufferCache(ws);
     revalidatePath("/channels");
     revalidatePath("/posts/new");
     revalidatePath("/calendar");
@@ -170,6 +171,7 @@ export async function saveBufferConnectionAction(_: FormState, fd: FormData): Pr
     const current = await one<{ settings: Record<string, any> }>("select settings from workspaces where id=$1", [ws]);
     const settings = { ...(current?.settings ?? {}), buffer: { api_key_enc: encrypt(key) } };
     await q("update workspaces set settings=$2::jsonb where id=$1", [ws, JSON.stringify(settings)]);
+    await clearBufferCache(ws);
     revalidatePath("/channels");
     revalidatePath("/posts/new");
     revalidatePath("/calendar");

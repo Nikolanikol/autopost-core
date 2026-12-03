@@ -1,12 +1,12 @@
 import { defaultWorkspaceId, q } from "@/lib/db";
 import { listCalendarPosts } from "@/lib/posts";
 import { workspaceTz } from "@/lib/slots";
-import { dayKey, wallTime, zonedToUtc } from "@/lib/tz";
+import { dayKey, fmtIn, wallTime, zonedToUtc } from "@/lib/tz";
 import { AutoRefresh } from "../AutoRefresh";
 import { Calendar, type CalDay, type CalFilter, type CalMetrics, type CalPost } from "./Calendar";
 import { platformName } from "@/components/PlatformIcon";
 import { captionSnippet, shortChannelName, validAccount } from "@/lib/calendarView";
-import { BufferApiError, hasBufferApiKey, listBufferChannels, listBufferScheduledPosts } from "@/lib/bufferApi";
+import { BufferApiError, bufferReadIssue, hasBufferApiKey, listBufferChannels, listBufferScheduledPosts, type BufferScheduledPost } from "@/lib/bufferApi";
 
 export const dynamic = "force-dynamic";
 
@@ -43,15 +43,31 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
     q<{ id: string; username: string | null; platform: string }>("select id, username, platform from social_accounts where workspace_id=$1 order by username", [ws]),
   ]);
   let bufferChannels: Awaited<ReturnType<typeof listBufferChannels>>["channels"] = [];
-  let bufferRows: Awaited<ReturnType<typeof listBufferScheduledPosts>> = [];
-  let bufferError: string | null = null;
+  let bufferRows: BufferScheduledPost[] = [];
+  let bufferNote: string | null = null;
   if (hasBuffer) {
     try {
       ({ channels: bufferChannels } = await listBufferChannels(ws));
       const activeChannels = bufferChannels.filter((channel) => !channel.isDisconnected);
       bufferRows = await listBufferScheduledPosts(ws, activeChannels.map((channel) => channel.id));
+      const issue = bufferReadIssue(ws);
+      if (issue) bufferNote = `Buffer сейчас не отвечает (${issue.message}). Посты Buffer показаны по данным на ${fmtIn(issue.dataAt, tz)}.`;
     } catch (e) {
-      bufferError = e instanceof BufferApiError ? e.message : "Не удалось синхронизировать календарь Buffer";
+      // Данных Buffer нет даже в кэше: показываем то, что ядро само отправило в Buffer и что ещё не вышло.
+      const reason = e instanceof BufferApiError ? e.message : "не удалось синхронизировать календарь Buffer";
+      bufferNote = `Календарь Buffer не обновлён: ${reason}. Показаны посты, которые отправило в Buffer само ядро; добавленных прямо в Buffer здесь не видно.`;
+      const sent = await q<{ buffer_post_id: string; channel_id: string; service: string; text: string; due_at: Date }>(
+        "select buffer_post_id, channel_id, service, text, due_at from buffer_posts where workspace_id=$1 and status='sent' and buffer_post_id is not null and due_at > now() order by due_at",
+        [ws]
+      );
+      bufferRows = sent.map((r) => ({
+        id: r.buffer_post_id,
+        text: r.text,
+        status: "scheduled",
+        dueAt: r.due_at.toISOString(),
+        channelId: r.channel_id,
+        channel: { id: r.channel_id, name: platformName(r.service), service: r.service },
+      }));
     }
   }
 
@@ -148,7 +164,7 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
   const pendingPosts: CalPost[] = pendingRows.map((p) => {
     const w = wallTime(p.due_at, tz);
     const channel = channelById.get(p.channel_id);
-    const channelName = channel ? shortChannelName(channel) : p.channel_id;
+    const channelName = channel ? shortChannelName(channel) : platformName(p.service);
     const platform = p.service.toLowerCase();
     return {
       id: `pending:${p.id}`,
@@ -188,7 +204,7 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
   return (
     <>
       <AutoRefresh active={posts.some((p) => p.status === "publishing")} />
-      {bufferError && <div className="alert bad">Календарь Buffer не обновлён: {bufferError}</div>}
+      {bufferNote && <div className="alert bad">{bufferNote}</div>}
       <Calendar
         days={days}
         posts={posts}

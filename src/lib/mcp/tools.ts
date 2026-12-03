@@ -7,7 +7,7 @@ import { listAccounts } from "@/lib/accounts";
 import { syncAccountAnalytics } from "@/lib/analytics";
 import { accountSummary, audience, dailySeries, onlineHours, topMedia } from "@/lib/analyticsQueries";
 import { ignoreComment, listComments, perform, syncComments } from "@/lib/comments";
-import { BufferApiError, listBufferChannels, listBufferScheduledPosts, type BufferChannel, type BufferPostSchedule } from "@/lib/bufferApi";
+import { BufferApiError, bufferReadIssue, listBufferChannels, listBufferScheduledPosts, type BufferChannel, type BufferPostSchedule } from "@/lib/bufferApi";
 import { prepareBufferAssets } from "@/lib/bufferMedia";
 import { scheduleBufferPost } from "@/lib/bufferQueue";
 import { bufferRowKey, PENDING_NOTE, queueLimit } from "@/lib/bufferQueueRules";
@@ -368,6 +368,10 @@ export function buildServer(ctx: ApiKeyContext) {
           return { id: c.id, service: c.service, name: c.name, paused: c.isQueuePaused, scheduled: n, free_slots_left: Math.max(0, FREE_LIMIT - n), pending: pending.filter((x) => x.channel_id === c.id).length };
         }),
         note: posts.length >= 100 ? "Показаны первые 100 постов организации; счётчики могут быть занижены" : undefined,
+        data_note: (() => {
+          const issue = bufferReadIssue(brand.id);
+          return issue ? `Buffer сейчас не отвечает (${issue.message}); очередь показана по данным на ${fmtIn(issue.dataAt, brand.timezone)}` : undefined;
+        })(),
         posts: posts.map((p) => ({
           id: p.id,
           channel: p.channel?.name,
