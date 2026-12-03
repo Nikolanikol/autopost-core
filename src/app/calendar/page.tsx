@@ -1,9 +1,9 @@
 import { defaultWorkspaceId, q } from "@/lib/db";
-import { listPostsBetween } from "@/lib/posts";
+import { listCalendarPosts } from "@/lib/posts";
 import { workspaceTz } from "@/lib/slots";
 import { dayKey, wallTime, zonedToUtc } from "@/lib/tz";
 import { AutoRefresh } from "../AutoRefresh";
-import { Calendar, type CalDay, type CalFilter, type CalPost } from "./Calendar";
+import { Calendar, type CalDay, type CalFilter, type CalMetrics, type CalPost } from "./Calendar";
 import { platformName } from "@/components/PlatformIcon";
 import { captionSnippet, shortChannelName, validAccount } from "@/lib/calendarView";
 import { BufferApiError, hasBufferApiKey, listBufferChannels, listBufferScheduledPosts } from "@/lib/bufferApi";
@@ -38,7 +38,7 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
   const [fy, fm, fd] = days[0].key.split("-").map(Number);
   const [ly, lm, ld] = days[41].key.split("-").map(Number);
   const [rows, hasBuffer, directAccounts] = await Promise.all([
-    listPostsBetween(ws, zonedToUtc(fy, fm, fd, 0, 0, tz), zonedToUtc(ly, lm, ld + 1, 0, 0, tz)),
+    listCalendarPosts(ws, zonedToUtc(fy, fm, fd, 0, 0, tz), zonedToUtc(ly, lm, ld + 1, 0, 0, tz)),
     hasBufferApiKey(ws),
     q<{ id: string; username: string | null; platform: string }>("select id, username, platform from social_accounts where workspace_id=$1 order by username", [ws]),
   ]);
@@ -57,20 +57,54 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
 
   // Отменённые не показываем: при пересоздании поста старая версия остаётся в базе
   // на то же время и в календаре выглядела как дубль.
-  const directPosts: CalPost[] = rows.filter((p: any) => p.status !== "canceled").map((p: any) => {
+  const directPosts: CalPost[] = rows.filter((p) => p.status !== "canceled").map((p) => {
     const w = wallTime(p.scheduled_at, tz);
-    const caption: string = p.base_caption ?? "";
-    const accounts = p.targets.map((t: any) => `${platformName(t.platform)} · @${t.username}`).join(", ");
+    const live = p.targets.filter((t) => t.status !== "canceled");
+    const first = live[0];
+    const caption = (p.base_caption?.trim() || first?.caption_override?.trim() || "").slice(0, 600);
+    const opt = first?.options ?? {};
+    const optType = typeof opt.type === "string" ? opt.type : null;
+    let kind: CalPost["kind"];
+    if (optType === "reel") kind = "reel";
+    else if (optType === "carousel") kind = "carousel";
+    else if (optType === "feed") kind = first && first.media.length > 1 ? "carousel" : "image";
+    else if (optType === "story") kind = "image";
+    else if (!first || first.media.length === 0) kind = "text";
+    else if (first.media.length > 1) kind = "carousel";
+    else kind = first.media[0]?.kind === "video" ? "reel" : "image";
+    const allMedia = live.flatMap((t) => t.media);
+    const thumb =
+      typeof opt.cover_url === "string" && opt.cover_url
+        ? opt.cover_url
+        : (first?.media.find((x) => x.kind === "image") ?? allMedia.find((x) => x.kind === "image"))?.public_url ?? null;
+    const video = (first?.media.find((x) => x.kind === "video") ?? allMedia.find((x) => x.kind === "video"))?.public_url ?? null;
+    // Метрики — сумма по целям, у которых они уже есть (обычно только опубликованные).
+    const withMetrics = live.filter((t) => t.metrics);
+    let metrics: CalMetrics | null = null;
+    if (withMetrics.length > 0) {
+      const sum = (k: keyof CalMetrics) => {
+        const vals = withMetrics.map((t) => t.metrics![k]).filter((v): v is number => v != null);
+        return vals.length ? vals.reduce((a, b) => a + b, 0) : null;
+      };
+      metrics = { views: sum("views"), reach: sum("reach"), likes: sum("likes"), comments: sum("comments"), saves: sum("saves"), shares: sum("shares") };
+    }
     return {
       id: p.id,
+      source: "direct" as const,
       status: p.status,
       at: p.scheduled_at.toISOString(),
       day: dayKey(p.scheduled_at, tz),
       time: `${String(w.hour).padStart(2, "0")}:${String(w.minute).padStart(2, "0")}`,
       caption: captionSnippet(caption),
-      tooltip: `${accounts}\n${caption.slice(0, 300)}`,
-      platforms: [...new Set<string>(p.targets.map((t: any) => t.platform))],
-      sourceKeys: [...new Set<string>(p.targets.map((t: any) => t.account_id))],
+      text: caption,
+      accounts: live.map((t) => `@${t.username}`).join(", "),
+      platforms: [...new Set(live.map((t) => t.platform.toLowerCase()))],
+      sourceKeys: [...new Set(live.map((t) => t.account_id))],
+      kind,
+      thumb,
+      video,
+      targets: live.map((t) => ({ label: `@${t.username}`, platform: t.platform.toLowerCase(), status: t.status, error: t.last_error, permalink: t.permalink })),
+      metrics,
     };
   });
   const channelById = new Map(bufferChannels.map((channel) => [channel.id, channel]));
@@ -86,16 +120,24 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
       const channel = channelById.get(p.channelId);
       const service = channel?.service ?? p.channel.service;
       const channelName = channel ? shortChannelName(channel) : p.channel.name;
+      const platform = service.toLowerCase();
       return {
         id: `buffer:${p.id}`,
+        source: "buffer" as const,
         status: "scheduled",
         at: at.toISOString(),
         day: dayKey(at, tz),
         time: `${String(w.hour).padStart(2, "0")}:${String(w.minute).padStart(2, "0")}`,
         caption: captionSnippet(p.text),
-        tooltip: `${platformName(service)} · ${channelName}\n${(p.text ?? "").slice(0, 300)}`,
-        platforms: [service],
+        text: (p.text ?? "").trim().slice(0, 600),
+        accounts: channelName,
+        platforms: [platform],
         sourceKeys: [p.channelId],
+        kind: platform === "youtube" || platform === "tiktok" ? ("reel" as const) : ("text" as const),
+        thumb: null,
+        video: null,
+        targets: [{ label: channelName, platform, status: "scheduled", error: null, permalink: null }],
+        metrics: null,
       };
     });
   // Отложенные посты Buffer (ждут места в очереди канала): отправленные уже приходят из Buffer, поэтому берём только pending.
@@ -107,16 +149,24 @@ export default async function CalendarPage({ searchParams }: { searchParams: Pro
     const w = wallTime(p.due_at, tz);
     const channel = channelById.get(p.channel_id);
     const channelName = channel ? shortChannelName(channel) : p.channel_id;
+    const platform = p.service.toLowerCase();
     return {
       id: `pending:${p.id}`,
+      source: "pending" as const,
       status: "pending",
       at: p.due_at.toISOString(),
       day: dayKey(p.due_at, tz),
       time: `${String(w.hour).padStart(2, "0")}:${String(w.minute).padStart(2, "0")}`,
       caption: captionSnippet(p.text),
-      tooltip: `ждёт места в очереди Buffer\n${platformName(p.service)} · ${channelName}\n${(p.text ?? "").slice(0, 300)}`,
-      platforms: [p.service],
+      text: (p.text ?? "").trim().slice(0, 600),
+      accounts: channelName,
+      platforms: [platform],
       sourceKeys: [p.channel_id],
+      kind: platform === "youtube" || platform === "tiktok" ? ("reel" as const) : ("text" as const),
+      thumb: null,
+      video: null,
+      targets: [{ label: channelName, platform, status: "pending", error: null, permalink: null }],
+      metrics: null,
     };
   });
   const posts = [...directPosts, ...bufferPosts, ...pendingPosts].sort((a, b) => a.at.localeCompare(b.at));

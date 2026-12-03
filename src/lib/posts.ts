@@ -183,6 +183,86 @@ export async function listPostsBetween(workspaceId: string, from: Date, to: Date
   );
 }
 
+export type CalendarTargetRow = {
+  account_id: string;
+  platform: string;
+  username: string;
+  status: string;
+  last_error: string | null;
+  permalink: string | null;
+  options: Record<string, unknown>;
+  caption_override: string | null;
+  media: { id: string; kind: "image" | "video"; public_url: string }[];
+  metrics: {
+    likes: number | null;
+    comments: number | null;
+    saves: number | null;
+    shares: number | null;
+    reach: number | null;
+    views: number | null;
+  } | null;
+};
+export type CalendarPostRow = {
+  id: string;
+  status: string;
+  scheduled_at: Date;
+  base_caption: string | null;
+  targets: CalendarTargetRow[];
+};
+
+/** Посты периода для календаря: цели, последние метрики и медиа — двумя запросами, без N+1. */
+export async function listCalendarPosts(
+  workspaceId: string,
+  from: Date,
+  to: Date,
+  accountId?: string | null
+): Promise<CalendarPostRow[]> {
+  const rows = await q<any>(
+    `select p.id, p.status, p.scheduled_at, p.base_caption,
+            json_agg(json_build_object(
+              'account_id', a.id, 'platform', a.platform, 'username', a.username, 'status', t.status,
+              'last_error', t.last_error, 'permalink', t.permalink, 'options', t.options,
+              'media_ids', t.media_ids, 'caption_override', t.caption_override,
+              'metrics', case when m.target_id is null then null else json_build_object(
+                'likes', m.likes, 'comments', m.comments, 'saves', m.saves,
+                'shares', m.shares, 'reach', m.reach, 'views', m.views) end
+            ) order by t.created_at, t.id) as targets
+       from posts p
+       join post_targets t on t.post_id = p.id
+       join social_accounts a on a.id = t.account_id
+       left join post_metrics_latest m on m.target_id = t.id
+      where p.workspace_id=$1 and p.scheduled_at >= $2 and p.scheduled_at < $3
+        and ($4::uuid is null or exists (select 1 from post_targets f where f.post_id = p.id and f.account_id = $4))
+      group by p.id order by p.scheduled_at`,
+    [workspaceId, from, to, accountId ?? null]
+  );
+  const ids = new Set<string>();
+  for (const r of rows) for (const t of r.targets) for (const id of t.media_ids ?? []) ids.add(id);
+  const media = new Map<string, { id: string; kind: "image" | "video"; public_url: string }>();
+  if (ids.size > 0) {
+    const ms = await q<any>(`select id, kind, public_url from media where id = any($1::uuid[])`, [[...ids]]);
+    for (const m of ms) media.set(m.id, m);
+  }
+  return rows.map((r: any) => ({
+    id: r.id,
+    status: r.status,
+    scheduled_at: r.scheduled_at,
+    base_caption: r.base_caption,
+    targets: r.targets.map((t: any) => ({
+      account_id: t.account_id,
+      platform: t.platform,
+      username: t.username,
+      status: t.status,
+      last_error: t.last_error,
+      permalink: t.permalink,
+      options: t.options ?? {},
+      caption_override: t.caption_override,
+      media: (t.media_ids ?? []).map((id: string) => media.get(id)).filter(Boolean),
+      metrics: t.metrics,
+    })),
+  }));
+}
+
 export async function countPosts(workspaceId: string, accountId?: string | null) {
   const r = await one<{ n: string }>(
     `select count(*) as n from posts p where p.workspace_id=$1
