@@ -119,7 +119,7 @@ describe("ответы в ветках в базе", { skip: ADMIN_URL ? false :
     assert.equal(ivan.matched_rule_id, null, "правила на ответы в ветках не срабатывают");
     assert.equal((await row("C1-OUR")).status, "ignored");
     assert.equal((await row("C2-MASHA")).status, "ignored");
-    assert.equal((await row("C3-SERG")).status, "ignored");
+    assert.equal((await row("C3-SERG")).status, "replied", "после него мы ответили с телефона — отвечен, а не пропущен");
     assert.equal((await row("C1")).status, "replied");
     assert.equal(sent.length, 0);
   });
@@ -196,14 +196,36 @@ describe("ответы в ветках в базе", { skip: ADMIN_URL ? false :
   it("вкладка «пропущенные»: чужие пропущенные без наших ответов, на них можно ответить", async () => {
     const list = await mod.listComments(accountId, "ignored", 50);
     const ids = list.map((c) => c.external_id).sort();
-    assert.deepEqual(ids, ["C2-MASHA", "C3-SERG", "C4-DIMA"], "свои комментарии и ответы в выдачу не попадают");
-    assert.equal((await mod.countComments(accountId)).ignored, 3);
+    assert.deepEqual(ids, ["C2-MASHA", "C4-DIMA"], "свои комментарии и ответы в выдачу не попадают");
+    assert.equal((await mod.countComments(accountId)).ignored, 2);
     assert.ok(!(await mod.listComments(accountId, "all", 50)).some((c) => c.external_id === "C4-DIMA"), "в «Все» пропущенных по-прежнему нет");
 
     const res = await mod.perform((await row("C4-DIMA")).id, { reply: "По гибриду считаем по документам" });
     assert.deepEqual(res.errors, []);
     assert.deepEqual(sent.at(-1), { target: "C4", text: "@dima По гибриду считаем по документам" });
     assert.equal((await row("C4-DIMA")).status, "replied");
-    assert.equal((await mod.countComments(accountId)).ignored, 2);
+    assert.equal((await mod.countComments(accountId)).ignored, 1);
+  });
+
+  it("пропущенный, на который потом ответили мимо сервиса, уходит из «Пропущенных» в «Отвеченные»", async () => {
+    // Комментарий пропустили вручную, а потом ответили на него с телефона (или напрямую через API).
+    feed.push(top("C5", "stefan", "Спасибо, что вы есть", 200, []));
+    await mod.syncComments(accountId);
+    await mod.ignoreComment((await row("C5")).id);
+    assert.equal((await row("C5")).status, "ignored");
+    feed.at(-1)!.replies.push(reply("C5-OUR", ACC, "Спасибо, приятно!", 210));
+
+    // Ответ в ветке, пропущенный вручную, после которого мы ответили в ветке с телефона.
+    const c4 = feed.find((c) => c.external_id === "C4")!;
+    c4.replies.push(reply("C4-OLEG", "oleg", "+1", 220));
+    await mod.syncComments(accountId);
+    await mod.ignoreComment((await row("C4-OLEG")).id);
+    c4.replies.push(reply("C4-PHONE", ACC, "Всем спасибо!", 230));
+
+    await mod.syncComments(accountId);
+    assert.equal((await row("C5")).status, "replied");
+    assert.equal((await row("C4-OLEG")).status, "replied");
+    assert.deepEqual((await mod.listComments(accountId, "ignored", 50)).map((c) => c.external_id), ["C2-MASHA"]);
+    assert.equal(sent.length, 3, "сами ничего не отправили");
   });
 });

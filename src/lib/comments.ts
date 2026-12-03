@@ -71,7 +71,8 @@ async function ourThreadReplies(acc: AccountCtx, parentExternalId: string): Prom
 /**
  * Пересчитать статусы ответов в ветке после опроса (когда известны все наши ответы в ней):
  * - «ignored» → «new», если ответ пришёл после нашего и мы на него не ответили (кроме пропущенных вручную);
- * - «new» → «replied», если после него мы ответили в ветке с телефона или напрямую через API.
+ * - «new» и «ignored» → «replied», если после него мы ответили в ветке с телефона или напрямую через API
+ *   (отвеченный не должен висеть в «Пропущенных», даже если его пропускали вручную).
  */
 async function reconcileThread(acc: AccountCtx, parentExternalId: string): Promise<{ opened: number; closed: number }> {
   const ours = await ourThreadReplies(acc, parentExternalId);
@@ -85,17 +86,19 @@ async function reconcileThread(acc: AccountCtx, parentExternalId: string): Promi
   );
   const open: string[] = [];
   const close: string[] = [];
+  const closeSkipped: string[] = [];
   for (const r of rows) {
     if (isOwn(acc, r)) continue;
     const at = new Date(r.commented_at);
-    if (r.status === "new" && answeredAfter(at, ours)) close.push(r.id);
+    if (answeredAfter(at, ours)) (r.status === "new" ? close : closeSkipped).push(r.id);
     else if (r.status === "ignored" && !r.manual && threadAwaits(at, ours)) open.push(r.id);
   }
   const move = (ids: string[], from: string, to: string) =>
     ids.length ? q("update ig_comments set status=$3, updated_at=now() where id = any($1::uuid[]) and status=$2", [ids, from, to]) : null;
   await move(open, "ignored", "new");
   await move(close, "new", "replied");
-  return { opened: open.length, closed: close.length };
+  await move(closeSkipped, "ignored", "replied");
+  return { opened: open.length, closed: close.length + closeSkipped.length };
 }
 
 /** Подстановки в шаблонах: {username} → @автор. */
@@ -292,10 +295,10 @@ export async function syncComments(accountId: string) {
       "poll"
     );
     if (r) added++;
-    // Мы уже отвечали (например, с телефона) — не показываем в «Новых».
+    // Мы уже отвечали (например, с телефона или напрямую через API) — не показываем ни в «Новых», ни в «Пропущенных».
     const done = await q(
-      "update ig_comments set status='replied', media_permalink=coalesce(media_permalink,$3), updated_at=now() where account_id=$1 and external_id=$2 and status='new' and $4::boolean returning id",
-      [acc.id, c.external_id, c.media_permalink, ours]
+      "update ig_comments set status='replied', media_permalink=coalesce(media_permalink,$3), updated_at=now() where account_id=$1 and external_id=$2 and status in ('new','ignored') and $4::boolean returning id",
+      [acc.id, c.external_id, c.media_permalink, ours && !isOwn(acc, c)]
     );
     marked += done.length;
     await q("update ig_comments set media_permalink=coalesce(media_permalink,$3), hidden=$4 where account_id=$1 and external_id=$2", [
