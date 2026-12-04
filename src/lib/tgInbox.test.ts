@@ -339,6 +339,23 @@ describe("одно окно: директ ↔ тема на базе", { skip: A
     assert.match(texts().at(-1)!, /^👤 📎 голосовое — <a href="https:\/\/cdn\.example\/expired\.mp4">открыть<\/a>$/);
   });
 
+  it("анонимный админ группы (пишет от имени группы) — его ответ уходит в директ", async () => {
+    const t = await topicOf("P1");
+    const before = sentToIg.length;
+    calls = [];
+    await fromManager(Number(t.thread_id), "Ответ от имени группы", {
+      from: { id: 1087968824, is_bot: true, first_name: "Group", username: "GroupAnonymousBot" },
+      sender_chat: { id: Number(CHAT), type: "supergroup" },
+    });
+    assert.equal(sentToIg.length, before + 1);
+    assert.equal(sentToIg.at(-1)!.text, "Ответ от имени группы");
+    await fromManager(Number(t.thread_id), "Чужой канал", {
+      from: { id: 136817688, is_bot: true, first_name: "Channel" },
+      sender_chat: { id: -1009999999999, type: "channel" },
+    });
+    assert.equal(sentToIg.length, before + 1, "от имени чужого канала — не менеджер");
+  });
+
   it("повтор того же апдейта (KMotors переслал дважды) — в директ уходит один раз", async () => {
     const t = await topicOf("P1");
     const before = sentToIg.length;
@@ -421,10 +438,10 @@ describe("одно окно: директ ↔ тема на базе", { skip: A
     await dm("P2", "in", "Алло", 4);
     const left = await db.one<any>("select count(*)::int as n from ig_messages m join ig_conversations c on c.id=m.conversation_id where c.participant_id='P2' and m.tg_relayed_at is null");
     assert.equal(left!.n, 1, "не ушедшее осталось непомеченным");
-    const conv = (await db.one<any>("select id from ig_conversations where participant_id='P2'"))!.id;
     calls = [];
-    await inbox.relayConversation(conv);
+    assert.deepEqual(await inbox.relayPending(), { conversations: 1, relayed: 1 }, "досылка worker'ом, без нового сообщения");
     assert.ok(texts().includes("👤 Алло"));
+    assert.deepEqual(await inbox.relayPending(), { conversations: 0, relayed: 0 });
   });
 
   it("напоминания: через час и за 4 часа до закрытия окна, по одному разу", async () => {

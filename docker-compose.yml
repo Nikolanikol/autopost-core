@@ -40,6 +40,9 @@ services:
       APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
       GRAPH_VERSION: ${GRAPH_VERSION:-v24.0}
+      # Опрос директа (минуты). Пока приложение Meta в режиме разработки, вебхуки сообщений
+      # клиентов не приходят — опрос единственный путь; 2 мин = 1 запрос к Graph на аккаунт.
+      MESSAGES_INTERVAL_MIN: ${MESSAGES_INTERVAL_MIN:-15}
       TG_INBOX_BOT_TOKEN: ${TG_INBOX_BOT_TOKEN:-}
       TG_INBOX_CHAT_ID: ${TG_INBOX_CHAT_ID:-}
       TG_INBOX_BRAND: ${TG_INBOX_BRAND:-}

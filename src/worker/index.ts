@@ -9,7 +9,7 @@ import { tiktokAccessToken } from "@/lib/tiktokAuth";
 import { collectMetrics } from "@/lib/metrics";
 import { syncComments } from "@/lib/comments";
 import { syncMessages } from "@/lib/messages";
-import { checkBot, remindWaiting } from "@/lib/tgInbox";
+import { checkBot, relayPending, remindWaiting } from "@/lib/tgInbox";
 import { topUpBufferQueues } from "@/lib/bufferQueue";
 import { publisherFor, PlatformError, type MediaItem, type PublishContext } from "@/publishers";
 
@@ -254,6 +254,9 @@ const runRemind = async () => {
   if (remindRunning) return;
   remindRunning = true;
   try {
+    // Сначала досылаем в темы то, что не ушло (Telegram был недоступен), потом напоминания.
+    const p = await relayPending();
+    if (p.relayed) console.log(`📨 дослано в темы: ${p.relayed}`);
     const r = await remindWaiting();
     if (r.sent) console.log(`📨 напоминаний «ждёт ответа»: ${r.sent}`);
   } catch (e) {

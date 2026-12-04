@@ -349,6 +349,25 @@ export async function relayConversation(conversationId: string): Promise<{ relay
   return { relayed };
 }
 
+/**
+ * Досылка: всё, что не попало в темы (Telegram был недоступен, тема не создалась), уходит со следующим проходом,
+ * не дожидаясь нового сообщения человека. Вызывает worker вместе с напоминаниями.
+ */
+export async function relayPending(): Promise<{ conversations: number; relayed: number }> {
+  const cfg = await inboxConfig();
+  if (!cfg) return { conversations: 0, relayed: 0 };
+  const rows = await q<{ conversation_id: string }>(
+    `select distinct m.conversation_id from ig_messages m
+       join ig_conversations c on c.id = m.conversation_id
+       join social_accounts a on a.id = c.account_id
+      where a.workspace_id = $1 and m.tg_relayed_at is null and m.sent_at > now() - make_interval(hours => $2)`,
+    [cfg.workspaceId, RELAY_MAX_AGE_H],
+  );
+  let relayed = 0;
+  for (const r of rows) relayed += (await relayConversation(r.conversation_id).catch(() => ({ relayed: 0 }))).relayed;
+  return { conversations: rows.length, relayed };
+}
+
 /** Для вызова из приёма сообщений: никогда не бросает. */
 export async function relaySafe(conversationId: string): Promise<void> {
   try {
@@ -367,9 +386,19 @@ type TgMessage = {
   text?: string;
   caption?: string;
   from?: { id: number; is_bot?: boolean; first_name?: string };
+  /** У анонимного админа — сама группа (а from — служебный бот GroupAnonymousBot). */
+  sender_chat?: { id: number };
   chat: { id: number };
   [k: string]: unknown;
 };
+
+/**
+ * Писал человек из группы, а не бот. Анонимный админ («Оставаться анонимным» в правах группы)
+ * приходит от служебного бота GroupAnonymousBot с sender_chat = сама группа — это менеджер, его пропускать нельзя.
+ */
+export function fromManager(m: Pick<TgMessage, "from" | "sender_chat" | "chat">): boolean {
+  return !m.from?.is_bot || m.sender_chat?.id === m.chat.id;
+}
 
 async function replyInThread(cfg: InboxConfig, m: TgMessage, text: string) {
   await telegram.call(cfg.token, "sendMessage", {
@@ -415,7 +444,7 @@ function failureText(error: string | undefined, partly: boolean): string {
 
 /** Сообщение менеджера в теме человека → в директ Instagram: вложение (если есть), потом текст или подпись. */
 async function handleTopicMessage(cfg: InboxConfig, m: TgMessage): Promise<void> {
-  if (m.from?.is_bot) return;
+  if (!fromManager(m)) return;
   if (String(m.chat.id) !== cfg.chatId || !m.is_topic_message || !m.message_thread_id) return;
   const t = await one<TopicRow>("select * from tg_inbox_topics where chat_id = $1 and thread_id = $2", [cfg.chatId, m.message_thread_id]);
   if (!t) return; // тема клиента бота KMotors или служебная — не наша
