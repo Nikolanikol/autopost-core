@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import pg from "pg";
 import type { CommentItem } from "@/publishers/types";
-import { cleanUsername, findPersonal, guessFromPhrase, likePattern, platformFromLabel, redactPersonal, stageAfterIncoming, todayIn } from "./leadRules";
+import { cleanUsername, findPersonal, guessFromPhrase, likePattern, platformFromLabel, PRODUCTS, redactPersonal, stageAfterIncoming, todayIn } from "./leadRules";
 
 describe("чистые помощники лидов", () => {
   it("cleanUsername убирает @ и пробелы", () => {
@@ -238,5 +238,25 @@ describe("лиды в базе", { skip: ADMIN_URL ? false : "нет TEST_DATABA
     const found = await leads.listLeads(ws, "all", 50, 0, "@PET");
     assert.deepEqual(found.map((l) => l.username), ["petr"]);
     assert.ok(found[0].conversation_status, "в списке видно состояние диалога");
+  });
+
+  it("продукт «Привоз из Китая»: лид создаётся и меняется, неизвестный продукт база не принимает", async () => {
+    assert.equal(PRODUCTS.china, "Привоз из Китая");
+    const { lead: voyah, created } = await leads.upsertLead(ws, { username: "voyah_fan", source: "manual", product: "china", wants: "Voyah Dream" });
+    assert.equal(created, true);
+    assert.equal(voyah.product, "china");
+    const site = await leads.upsertLead(ws, { channel: "site", platform: "site", source: "site", external_ref: "site-china-1", product: "china" });
+    assert.equal(site.lead.product, "china", "заявка с сайта или бота");
+    const moved = await leads.updateLead(ws, (await lead("petr")).id, { product: "china" });
+    assert.equal(moved.product, "china");
+    await assert.rejects(db.q("update leads set product='usa' where id=$1", [voyah.id]), /leads_product_check/);
+  });
+
+  it("справочник продуктов совпадает с ограничением в базе", async () => {
+    const def = (await db.one<{ def: string }>(
+      "select pg_get_constraintdef(oid) as def from pg_constraint where conname='leads_product_check'"
+    ))!.def;
+    const inDb = [...def.matchAll(/'(\w+)'::text/g)].map((m) => m[1]).sort();
+    assert.deepEqual(inDb, Object.keys(PRODUCTS).sort());
   });
 });

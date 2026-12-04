@@ -21,6 +21,7 @@ export const SEGMENTS = {
 export const PRODUCTS = {
   korea: "Привоз из Кореи",
   japan: "Привоз из Японии",
+  china: "Привоз из Китая",
   report: "Отчёт $6",
   order: "Под заказ: мото, трактор",
   customs: "Помощь с оформлением",
