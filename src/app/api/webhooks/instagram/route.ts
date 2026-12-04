@@ -19,27 +19,47 @@ export async function GET(req: Request) {
   return new Response("forbidden", { status: 403 });
 }
 
-function validSignature(raw: string, header: string | null, secret: string) {
-  if (!header?.startsWith("sha256=")) return false;
-  const expected = createHmac("sha256", secret).update(raw).digest("hex");
-  const got = header.slice(7);
+/** Подпись Meta: "<алгоритм>=<hex HMAC тела секретом приложения>". Считаем по байтам тела как они пришли. */
+function signatureMatches(raw: Buffer, header: string | null, secret: string, algo: "sha256" | "sha1") {
+  const prefix = `${algo}=`;
+  if (!header?.startsWith(prefix)) return false;
+  const expected = createHmac(algo, secret).update(raw).digest("hex");
+  const got = header.slice(prefix.length).trim().toLowerCase();
   return got.length === expected.length && timingSafeEqual(Buffer.from(got), Buffer.from(expected));
 }
 
+/** Каков секрет, не раскрывая его: длина, пробелы по краям, похож ли на секрет Meta (32 знака 0-9a-f). */
+function describeSecret(value: string) {
+  const t = value.trim();
+  return [
+    `секрет ${value.length} знаков`,
+    value !== t ? "с пробелами или переводом строки по краям" : "",
+    /^[0-9a-f]{32}$/.test(t) ? "" : "не похож на секрет Meta (32 знака 0-9a-f)",
+  ]
+    .filter(Boolean)
+    .join(", ");
+}
+
 export async function POST(req: Request) {
-  const secret = process.env.META_APP_SECRET;
+  const rawSecret = process.env.META_APP_SECRET ?? "";
+  // Пробел или перевод строки при вставке в Coolify не видно глазами, а подпись из-за него не сходится.
+  const secret = rawSecret.trim();
   if (!secret) return NextResponse.json({ error: "META_APP_SECRET не задан" }, { status: 503 });
-  const raw = await req.text();
-  const signature = req.headers.get("x-hub-signature-256");
-  if (!validSignature(raw, signature, secret)) {
-    // Чаще всего значит: META_APP_SECRET в Coolify не от приложения «autopost-dev» (или с лишним пробелом).
-    console.warn(`[webhook] отклонён: подпись не сошлась (${signature ? "подпись есть" : "подписи нет"}, ${raw.length} байт)`);
+  const raw = Buffer.from(await req.arrayBuffer());
+  const sig256 = req.headers.get("x-hub-signature-256");
+  if (!signatureMatches(raw, sig256, secret, "sha256")) {
+    // Meta кладёт ещё и старую подпись sha1. Сошлась sha1, а sha256 нет — дело в подсчёте; не сошлись обе — секрет не тот.
+    const sig1 = req.headers.get("x-hub-signature");
+    const sha1 = !sig1 ? "sha1 нет" : signatureMatches(raw, sig1, secret, "sha1") ? "sha1 сошлась" : "sha1 тоже не сошлась";
+    console.warn(
+      `[webhook] отклонён: подпись не сошлась (${sig256 ? "sha256 есть" : "sha256 нет"}, ${sha1}, ${raw.length} байт; ${describeSecret(rawSecret)})`
+    );
     return NextResponse.json({ error: "bad signature" }, { status: 401 });
   }
 
   let body: any;
   try {
-    body = JSON.parse(raw);
+    body = JSON.parse(raw.toString("utf8"));
   } catch {
     return NextResponse.json({ error: "bad json" }, { status: 400 });
   }
