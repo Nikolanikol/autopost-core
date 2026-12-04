@@ -30,8 +30,12 @@ export async function POST(req: Request) {
   const secret = process.env.META_APP_SECRET;
   if (!secret) return NextResponse.json({ error: "META_APP_SECRET не задан" }, { status: 503 });
   const raw = await req.text();
-  if (!validSignature(raw, req.headers.get("x-hub-signature-256"), secret))
+  const signature = req.headers.get("x-hub-signature-256");
+  if (!validSignature(raw, signature, secret)) {
+    // Чаще всего значит: META_APP_SECRET в Coolify не от приложения «autopost-dev» (или с лишним пробелом).
+    console.warn(`[webhook] отклонён: подпись не сошлась (${signature ? "подпись есть" : "подписи нет"}, ${raw.length} байт)`);
     return NextResponse.json({ error: "bad signature" }, { status: 401 });
+  }
 
   let body: any;
   try {
@@ -47,6 +51,8 @@ export async function POST(req: Request) {
       ...(entry.changes ?? []).map((c: any) => ({ field: String(c.field), payload: c.value ?? {} })),
       ...(entry.messaging ?? []).map((m: any) => ({ field: "messages", payload: m })),
     ];
+    // Одна строка на пакет: что пришло и для какого аккаунта. Текст сообщений и комментариев в лог не пишем.
+    console.log(`[webhook] ${items.map((i) => i.field).join(", ") || "пусто"} → ${igId || "?"}${acc ? "" : " (аккаунт не наш)"}`);
     for (const it of items) {
       await q("insert into ig_events (account_id, ig_user_id, field, payload) values ($1,$2,$3,$4)", [
         acc?.id ?? null,
