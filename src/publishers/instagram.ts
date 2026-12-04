@@ -432,6 +432,15 @@ export const instagram: Publisher = {
     return { id: String(r.message_id) };
   },
 
+  // Форматы Instagram: фото png/jpeg/gif до 8 МБ; аудио aac/m4a/wav/mp4, видео mp4/mov/webm и pdf — до 25 МБ.
+  async sendAttachment(externalId, recipientId, attachment, token) {
+    const r = await api<{ message_id: string }>(token, "POST", `${externalId}/messages`, {
+      recipient: JSON.stringify({ id: recipientId }),
+      message: JSON.stringify({ attachment: { type: attachment.type, payload: { url: attachment.url } } }),
+    });
+    return { id: String(r.message_id) };
+  },
+
   async profileUsername(userId, token) {
     const r = await api<{ username?: string }>(token, "GET", userId, { fields: "username" });
     return r.username ?? null;

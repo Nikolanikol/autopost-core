@@ -2,7 +2,7 @@ import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { extname } from "node:path";
 import { Readable } from "node:stream";
-import { EXT_MIME, pathFor } from "@/lib/storage";
+import { pathFor, serveMime } from "@/lib/storage";
 
 export const runtime = "nodejs";
 
@@ -15,9 +15,10 @@ export async function GET(req: Request, ctx: { params: Promise<{ key: string[] }
   if (!path || !info?.isFile()) return new Response("Not found", { status: 404 });
 
   const headers: Record<string, string> = {
-    "content-type": EXT_MIME[extname(path).toLowerCase()] ?? "application/octet-stream",
+    "content-type": serveMime(extname(path).toLowerCase()) ?? "application/octet-stream",
     "accept-ranges": "bytes",
-    "cache-control": "public, max-age=31536000, immutable",
+    // Временные вложения для директа (tmp-dm/) не кэшируем нигде: через час их уже не должно быть.
+    "cache-control": key[0] === "tmp-dm" ? "no-store" : "public, max-age=31536000, immutable",
   };
   const range = req.headers.get("range")?.match(/bytes=(\d*)-(\d*)/);
   if (range) {

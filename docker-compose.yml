@@ -15,6 +15,10 @@ services:
       # Вебхук Instagram (/api/webhooks/instagram): проверка адреса и подписи событий Meta
       META_APP_SECRET: ${META_APP_SECRET:-}
       IG_WEBHOOK_VERIFY_TOKEN: ${IG_WEBHOOK_VERIFY_TOKEN:-}
+      # Директ Instagram в темы Telegram (docs/TELEGRAM_INBOX.md); пусто — связка выключена
+      TG_INBOX_BOT_TOKEN: ${TG_INBOX_BOT_TOKEN:-}
+      TG_INBOX_CHAT_ID: ${TG_INBOX_CHAT_ID:-}
+      TG_INBOX_BRAND: ${TG_INBOX_BRAND:-}
     volumes:
       - storage:/data/storage
     depends_on:
@@ -36,6 +40,9 @@ services:
       APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
       GRAPH_VERSION: ${GRAPH_VERSION:-v24.0}
+      TG_INBOX_BOT_TOKEN: ${TG_INBOX_BOT_TOKEN:-}
+      TG_INBOX_CHAT_ID: ${TG_INBOX_CHAT_ID:-}
+      TG_INBOX_BRAND: ${TG_INBOX_BRAND:-}
     depends_on:
       web:
         condition: service_healthy

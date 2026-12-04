@@ -9,6 +9,7 @@ import { tiktokAccessToken } from "@/lib/tiktokAuth";
 import { collectMetrics } from "@/lib/metrics";
 import { syncComments } from "@/lib/comments";
 import { syncMessages } from "@/lib/messages";
+import { checkBot, remindWaiting } from "@/lib/tgInbox";
 import { topUpBufferQueues } from "@/lib/bufferQueue";
 import { publisherFor, PlatformError, type MediaItem, type PublishContext } from "@/publishers";
 
@@ -242,6 +243,27 @@ const runMessages = async () => {
 setTimeout(runMessages, 120_000);
 const messagesTimer = setInterval(runMessages, MESSAGES_INTERVAL_MIN * 60_000);
 
+// Директ в Telegram (одно окно, src/lib/tgInbox.ts): проверка бота при старте и напоминания «ждёт ответа».
+// Вебхук бота — у KMotors, ядро его не трогает.
+checkBot()
+  .then((r) => console.log(`📨 Telegram-окно: ${r}`))
+  .catch((e) => console.error("📨 Telegram-окно:", (e as Error).message));
+const REMIND_INTERVAL_MIN = Number(process.env.TG_INBOX_REMIND_INTERVAL_MIN) || 5;
+let remindRunning = false;
+const runRemind = async () => {
+  if (remindRunning) return;
+  remindRunning = true;
+  try {
+    const r = await remindWaiting();
+    if (r.sent) console.log(`📨 напоминаний «ждёт ответа»: ${r.sent}`);
+  } catch (e) {
+    console.error("📨 напоминания:", (e as Error).message);
+  } finally {
+    remindRunning = false;
+  }
+};
+const remindTimer = setInterval(runRemind, REMIND_INTERVAL_MIN * 60_000);
+
 // Отложенная очередь Buffer: досылаем посты, когда в очереди канала освобождается место (по умолчанию каждые 5 минут).
 const BUFFER_QUEUE_INTERVAL_MIN = Number(process.env.BUFFER_QUEUE_INTERVAL_MIN) || 5;
 let bufferQueueRunning = false;
@@ -266,6 +288,7 @@ const shutdown = async () => {
   clearInterval(commentsTimer);
   clearInterval(messagesTimer);
   clearInterval(bufferQueueTimer);
+  clearInterval(remindTimer);
   await boss.stop({ graceful: true, timeout: 30_000 });
   await pool.end();
   process.exit(0);

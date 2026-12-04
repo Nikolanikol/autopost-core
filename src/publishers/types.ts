@@ -71,6 +71,13 @@ export interface Publisher {
   listConversations?(externalId: string, token: string, opts: { limit: number; messagesPerConversation: number }): Promise<ConversationItem[]>;
   /** Ответить человеку в личные сообщения (окно — 24 часа после его последнего сообщения). */
   sendMessage?(externalId: string, recipientId: string, text: string, token: string): Promise<{ id: string }>;
+  /** Вложение в личные сообщения по публичной ссылке (Instagram скачивает файл сам). */
+  sendAttachment?(
+    externalId: string,
+    recipientId: string,
+    attachment: { type: "image" | "audio" | "video" | "file"; url: string },
+    token: string
+  ): Promise<{ id: string }>;
   /** Имя профиля по IGSID (для вебхука, где приходит только id). */
   profileUsername?(userId: string, token: string): Promise<string | null>;
 }

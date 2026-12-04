@@ -3,6 +3,7 @@
 import { decrypt } from "./crypto";
 import { one, q } from "./db";
 import { leadFromConversation } from "./leads";
+import { relaySafe } from "./tgInbox";
 import { publisherFor } from "@/publishers";
 
 export const REPLY_WINDOW_H = 24;
@@ -37,8 +38,17 @@ async function upsertConversation(accountId: string, participantId: string, user
   return row!.id;
 }
 
-/** Сохранить сообщение. false — такое уже есть (вебхук и опрос присылают одно и то же). */
-async function addMessage(accountId: string, conversationId: string, m: InMessage, source: "webhook" | "poll" | "api"): Promise<boolean> {
+/**
+ * Сохранить сообщение. false — такое уже есть (вебхук и опрос присылают одно и то же).
+ * relayed — сообщение уже есть в теме Telegram (ответ написан в самой теме), копировать туда не нужно.
+ */
+async function addMessage(
+  accountId: string,
+  conversationId: string,
+  m: InMessage,
+  source: "webhook" | "poll" | "api",
+  opts: { relayed?: boolean } = {}
+): Promise<boolean> {
   // Идентификатор из вебхука и из опроса может отличаться — страхуемся совпадением по тексту и времени
   // (только среди сообщений из другого источника: два одинаковых «?» подряд от человека не склеиваем).
   const twin = await one(
@@ -48,9 +58,9 @@ async function addMessage(accountId: string, conversationId: string, m: InMessag
   );
   if (twin) return false;
   const row = await one<{ id: string }>(
-    `insert into ig_messages (conversation_id, account_id, external_id, direction, text, attachments, sent_at, source)
-     values ($1,$2,$3,$4,$5,$6,$7,$8) on conflict (account_id, external_id) do nothing returning id`,
-    [conversationId, accountId, m.external_id, m.direction, m.text, JSON.stringify(m.attachments ?? []), m.sent_at.toISOString(), source]
+    `insert into ig_messages (conversation_id, account_id, external_id, direction, text, attachments, sent_at, source, tg_relayed_at)
+     values ($1,$2,$3,$4,$5,$6,$7,$8, case when $9::boolean then now() end) on conflict (account_id, external_id) do nothing returning id`,
+    [conversationId, accountId, m.external_id, m.direction, m.text, JSON.stringify(m.attachments ?? []), m.sent_at.toISOString(), source, Boolean(opts.relayed)]
   );
   return Boolean(row);
 }
@@ -116,7 +126,10 @@ export async function ingestWebhookMessage(igUserId: string, ev: any) {
     },
     "webhook"
   );
-  if (added) await refreshConversation(convId);
+  if (added) {
+    await refreshConversation(convId);
+    await relaySafe(convId);
+  }
   return { conversationId: convId, added };
 }
 
@@ -154,6 +167,7 @@ export async function syncMessages(accountId: string, opts: { sinceDays?: number
     }
     const conv = await one<{ last_message_at: string | null }>("select last_message_at from ig_conversations where id=$1", [convId]);
     if (changed || !conv?.last_message_at) await refreshConversation(convId);
+    if (changed) await relaySafe(convId);
   }
   return { conversations, added };
 }
@@ -165,12 +179,44 @@ export function replyWindow(lastIncomingAt: string | Date | null): { open: boole
   return { open: left > 0, hoursLeft: Math.max(0, Math.round(left * 10) / 10) };
 }
 
-/** Ответить в диалог. Ошибка возвращается текстом, а не бросается — как в perform() для комментариев. */
-export async function replyToConversation(conversationId: string, text: string): Promise<{ ok: boolean; error?: string; messageId?: string }> {
-  const c = await one<any>("select * from ig_conversations where id=$1", [conversationId]);
-  if (!c) throw new Error("Диалог не найден");
+type Outgoing =
+  | { kind: "text"; text: string }
+  | { kind: "attachment"; type: "image" | "audio" | "video" | "file"; url: string };
+
+/**
+ * Ответить в диалог. Ошибка возвращается текстом, а не бросается — как в perform() для комментариев.
+ * fromTelegram — ответ написан в теме Telegram: в тему его не копируем (он там уже есть).
+ * Ответ из ядра (страница «Сообщения», MCP) копируется в тему, чтобы там была вся переписка.
+ */
+export async function replyToConversation(
+  conversationId: string,
+  text: string,
+  opts: { fromTelegram?: boolean } = {}
+): Promise<{ ok: boolean; error?: string; messageId?: string }> {
   const body = text.trim();
   if (!body) return { ok: false, error: "Пустой текст" };
+  return deliver(conversationId, { kind: "text", text: body }, opts);
+}
+
+/**
+ * Отправить вложение (фото, голосовое, видео, PDF) по публичной ссылке. Пока — только из темы Telegram.
+ * В базе остаётся только тип вложения: ссылка временная, файл удаляется после отправки.
+ */
+export async function sendAttachmentToConversation(
+  conversationId: string,
+  attachment: { type: "image" | "audio" | "video" | "file"; url: string },
+  opts: { fromTelegram?: boolean } = {}
+): Promise<{ ok: boolean; error?: string; messageId?: string }> {
+  return deliver(conversationId, { kind: "attachment", ...attachment }, opts);
+}
+
+async function deliver(
+  conversationId: string,
+  out: Outgoing,
+  opts: { fromTelegram?: boolean }
+): Promise<{ ok: boolean; error?: string; messageId?: string }> {
+  const c = await one<any>("select * from ig_conversations where id=$1", [conversationId]);
+  if (!c) throw new Error("Диалог не найден");
   const w = replyWindow(c.last_incoming_at);
   if (!w.open) {
     const err = `Окно ответа закрыто: человек писал больше ${REPLY_WINDOW_H} часов назад — Instagram не принимает такие сообщения`;
@@ -180,10 +226,24 @@ export async function replyToConversation(conversationId: string, text: string):
   const acc = await accountCtx(c.account_id);
   const pub = publisherFor(acc.platform);
   try {
-    const r = await pub.sendMessage!(acc.external_id, c.participant_id, body, acc.token);
-    await addMessage(acc.id, conversationId, { external_id: r.id, direction: "out", text: body, sent_at: new Date() }, "api");
+    let r: { id: string };
+    if (out.kind === "text") r = await pub.sendMessage!(acc.external_id, c.participant_id, out.text, acc.token);
+    else {
+      if (!pub.sendAttachment) throw new Error("Площадка не умеет отправлять вложения");
+      r = await pub.sendAttachment(acc.external_id, c.participant_id, { type: out.type, url: out.url }, acc.token);
+    }
+    await addMessage(
+      acc.id,
+      conversationId,
+      out.kind === "text"
+        ? { external_id: r.id, direction: "out", text: out.text, sent_at: new Date() }
+        : { external_id: r.id, direction: "out", text: "", attachments: [{ type: out.type, url: null }], sent_at: new Date() },
+      "api",
+      { relayed: opts.fromTelegram }
+    );
     await q("update ig_conversations set last_error=null where id=$1", [conversationId]);
     await refreshConversation(conversationId);
+    await relaySafe(conversationId);
     return { ok: true, messageId: r.id };
   } catch (e) {
     const err = (e as Error).message;
