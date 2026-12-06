@@ -42,7 +42,7 @@ export async function notifyDraft(workspaceId: string, p: Record<string, any>) {
   await sendTelegram(tg.bot_token_enc, tg.chat_id, text).catch((e) => console.error("[notify draft]", e?.message ?? e));
 }
 
-const PLATFORM_LABEL: Record<string, string> = { instagram: "Instagram", tiktok: "TikTok" };
+const PLATFORM_LABEL: Record<string, string> = { instagram: "Instagram", tiktok: "TikTok", youtube: "YouTube" };
 
 const esc = (s: string) => s.replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" })[c]!);
 

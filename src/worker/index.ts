@@ -7,7 +7,7 @@ import { refreshPostStatus } from "@/lib/posts";
 import { emit, notifyDraft } from "@/lib/notify";
 import { tiktokAccessToken } from "@/lib/tiktokAuth";
 import { collectMetrics } from "@/lib/metrics";
-import { syncComments } from "@/lib/comments";
+import { COMMENT_PLATFORMS, syncComments } from "@/lib/comments";
 import { syncMessages } from "@/lib/messages";
 import { checkBot, relayPending, remindWaiting } from "@/lib/tgInbox";
 import { topUpBufferQueues } from "@/lib/bufferQueue";
@@ -198,13 +198,17 @@ setTimeout(runMetrics, 60_000);
 const metricsTimer = setInterval(runMetrics, METRICS_INTERVAL_MIN * 60_000);
 
 // Комментарии: страховочный опрос на случай пропущенных вебхуков (по умолчанию каждые 15 минут).
+// У YouTube вебхуков на комментарии нет — для него этот опрос единственный источник (≈ 2–3 единицы квоты за раз).
 const COMMENTS_INTERVAL_MIN = Number(process.env.COMMENTS_INTERVAL_MIN) || 15;
 let commentsRunning = false;
 const runComments = async () => {
   if (commentsRunning) return;
   commentsRunning = true;
   try {
-    const accs = await q<{ id: string; username: string | null }>("select id, username from social_accounts where platform='instagram' and status='active'");
+    const accs = await q<{ id: string; username: string | null }>(
+      "select id, username from social_accounts where platform = any($1::text[]) and status='active'",
+      [COMMENT_PLATFORMS]
+    );
     for (const a of accs) {
       try {
         const r = await syncComments(a.id);

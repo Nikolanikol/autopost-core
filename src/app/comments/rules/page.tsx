@@ -14,12 +14,13 @@ const ACTIONS: Record<string, string> = {
 
 export default async function RulesPage() {
   const ws = await defaultWorkspaceId();
-  const accounts = await q<{ id: string; username: string | null }>(
-    "select id, username from social_accounts where workspace_id=$1 and platform='instagram' order by username",
+  const accounts = await q<{ id: string; username: string | null; platform: string }>(
+    "select id, username, platform from social_accounts where workspace_id=$1 and platform in ('instagram','youtube') order by platform, username",
     [ws]
   );
+  const label = (a: { username: string | null; platform: string }) => `@${a.username}${a.platform === "youtube" ? " · YouTube" : ""}`;
   const rules = await q<any>(
-    `select r.*, a.username from comment_rules r left join social_accounts a on a.id = r.account_id
+    `select r.*, a.username, a.platform from comment_rules r left join social_accounts a on a.id = r.account_id
       where r.workspace_id=$1 order by r.priority, r.created_at`,
     [ws]
   );
@@ -35,6 +36,8 @@ export default async function RulesPage() {
         Пока «Авто» выключено, ядро только готовит ответ, а отправляете вы одним нажатием в разделе «Комментарии».
         Автоответ срабатывает один раз, только на свежие комментарии (до 2 часов), не чаще 15 в час на аккаунт и не отвечает
         одному автору дважды под одним постом за сутки. В тексте можно использовать <code>{"{username}"}</code> — подставится @автор.
+        На YouTube работают только правила, выбранные для YouTube-аккаунта: правила «для всех аккаунтов» написаны под Instagram,
+        а личных сообщений на YouTube нет.
       </p>
 
       {rules.length === 0 && <div className="card muted">Правил пока нет.</div>}
@@ -43,7 +46,7 @@ export default async function RulesPage() {
           <div className="row" style={{ justifyContent: "space-between", gap: 8 }}>
             <div>
               <b>{r.name}</b>
-              <span className="muted small"> · {r.username ? `@${r.username}` : "все аккаунты"} · {ACTIONS[r.action]}</span>
+              <span className="muted small"> · {r.username ? `@${r.username}${r.platform === "youtube" ? " · YouTube" : ""}` : "все аккаунты Instagram"} · {ACTIONS[r.action]}</span>
             </div>
             <div className="row" style={{ gap: 6 }}>
               <form action={toggleRuleAction}>
@@ -78,7 +81,7 @@ export default async function RulesPage() {
         <label>Название</label>
         <Input type="text" name="name" placeholder="Вопрос про цену" required />
         <label>Для аккаунта</label>
-        <Dropdown name="account_id" defaultValue="" options={[{ value: "", label: "Все аккаунты" }, ...accounts.map((a) => ({ value: a.id, label: "@" + a.username }))]} />
+        <Dropdown name="account_id" defaultValue="" options={[{ value: "", label: "Все аккаунты Instagram" }, ...accounts.map((a) => ({ value: a.id, label: label(a) }))]} />
         <label>Ключевые слова (через запятую)</label>
         <Input type="text" name="keywords" placeholder="цена, сколько стоит, price" required />
         <label>Действие</label>

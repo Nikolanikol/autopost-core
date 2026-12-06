@@ -67,7 +67,11 @@ async function pickAccount(brand: Brand, arg?: string): Promise<Acc> {
     return hit;
   }
   if (accs.length === 1) return accs[0];
-  throw new ToolError(`Укажите account (@username или id). В бренде «${brand.name}»: ${accs.map((x) => "@" + x.username).join(", ") || "нет аккаунтов"}`);
+  // Без account — основной аккаунт: единственный Instagram бренда (YouTube и TikTok подключены как дополнительные).
+  const ig = accs.filter((x) => x.platform === "instagram");
+  if (ig.length === 1) return ig[0];
+  const list = accs.map((x) => `@${x.username}${x.platform === "instagram" ? "" : ` (${x.platform})`}`).join(", ");
+  throw new ToolError(`Укажите account (@username или id). В бренде «${brand.name}»: ${list || "нет аккаунтов"}`);
 }
 
 async function bufferChannelsOf(brand: Brand): Promise<BufferChannel[]> {
@@ -99,13 +103,16 @@ const INSTRUCTIONS = `Сервис автопостинга и аналитик�
 5. Аналитика берётся из базы (обновляется раз в 3 часа); analytics_refresh запрашивай только если нужны свежие цифры.
 6. Не делай выводов по нулям: у новых аккаунтов (<100 подписчиков) Instagram не отдаёт часть метрик.
 7. Ошибки инструментов возвращаются текстом — прочти причину и исправь запрос, а не повторяй его вслепую.
-8. Площадки: Instagram публикуется напрямую (accounts), Threads, YouTube и TikTok — через каналы Buffer (buffer_channels; список — list_buffer_channels). У Threads отдельный короткий текст threads_text (лимит 500 байт UTF-8, кириллица занимает 2 байта на букву), у YouTube свой заголовок youtube_title (до 100 знаков), YouTube и TikTok требуют видео. В Buffer Free до 10 запланированных постов в очереди канала — смотри list_buffer_queue. Если места нет, create_post с ISO-временем не падает: пост получает статус pending и хранится в ядре, воркер досылает его в Buffer по мере освобождения места (просроченные становятся ошибкой); отменить — cancel_buffer_pending. Для дубля поста Instagram передай source_post_id. Комментарии и сообщения Threads, YouTube и TikTok через API недоступны (только Instagram). idempotency_key защищает и Buffer-only вызовы (повтор вернёт уже созданные записи).
+8. Площадки: Instagram публикуется напрямую (accounts), Threads, YouTube и TikTok — через каналы Buffer (buffer_channels; список — list_buffer_channels). У Threads отдельный короткий текст threads_text (лимит 500 байт UTF-8, кириллица занимает 2 байта на букву), у YouTube свой заголовок youtube_title (до 100 знаков), YouTube и TikTok требуют видео. В Buffer Free до 10 запланированных постов в очереди канала — смотри list_buffer_queue. Если места нет, create_post с ISO-временем не падает: пост получает статус pending и хранится в ядре, воркер досылает его в Buffer по мере освобождения места (просроченные становятся ошибкой); отменить — cancel_buffer_pending. Для дубля поста Instagram передай source_post_id. Комментарии: Instagram и YouTube. Канал YouTube подключён как аккаунт с platform=youtube только ради комментариев (публикация на YouTube — по-прежнему через Buffer); у YouTube нет личных сообщений (dm в reply_comment не работает), hide_comment отправляет комментарий на проверку (вернуть можно), лиды из комментариев YouTube не заводятся, общие правила бренда на YouTube не действуют — только правила, созданные для YouTube-аккаунта; ответ или скрытие стоят 50 единиц из дневной квоты YouTube 10 000. Комментарии и сообщения Threads и TikTok через API недоступны. idempotency_key защищает и Buffer-only вызовы (повтор вернёт уже созданные записи).
 9. Лиды (list_leads, create_lead, update_lead) — кто обратился и на каком он этапе. Кодовая фраза в комментарии и новое сообщение в директ заводят лида сами; ответ человека в директе сам переводит «контакт» в «диалог». Остальные этапы, следующий шаг, срок и суммы ставь через update_lead. Паспорт, телефон, адрес и данные документов в лида не записывай.`;
 
 export function buildServer(ctx: ApiKeyContext) {
   const server = new McpServer({ name: "autopost-core", version: "1.0.0" }, { instructions: INSTRUCTIONS });
   const brandArg = z.string().optional().describe("Название или id бренда. Обязателен, если брендов несколько.");
-  const accountArg = z.string().optional().describe("@username или id аккаунта. Можно не указывать, если в бренде один аккаунт.");
+  const accountArg = z
+    .string()
+    .optional()
+    .describe("@username или id аккаунта. Без него берётся единственный Instagram-аккаунт бренда; для YouTube укажите его аккаунт.");
 
   type Hints = { readOnly?: boolean; destructive?: boolean; idempotent?: boolean; external?: boolean };
   function tool<S extends z.ZodRawShape>(
@@ -717,7 +724,7 @@ export function buildServer(ctx: ApiKeyContext) {
 
   async function ownComment(brand: Brand, id: string) {
     const c = await one<any>(
-      "select c.*, a.username as account_username from ig_comments c join social_accounts a on a.id=c.account_id where c.id=$1 and a.workspace_id=$2",
+      "select c.*, a.username as account_username, a.platform as account_platform from ig_comments c join social_accounts a on a.id=c.account_id where c.id=$1 and a.workspace_id=$2",
       [id, brand.id]
     );
     if (!c) throw new ToolError("Комментарий не найден в этом бренде (нужен id из list_comments)");
@@ -726,7 +733,7 @@ export function buildServer(ctx: ApiKeyContext) {
 
   tool(
     "list_comments",
-    "Комментарии под публикациями аккаунта. status: new — ждут ответа, done — обработанные, all — все, кроме пропущенных, ignored — пропущенные (вручную или чужие ответы в ветках без нас; на них тоже можно ответить reply_comment по id). " +
+    "Комментарии под публикациями аккаунта (Instagram или YouTube — по account). status: new — ждут ответа, done — обработанные, all — все, кроме пропущенных, ignored — пропущенные (вручную или чужие ответы в ветках без нас; на них тоже можно ответить reply_comment по id). " +
       "В ответе есть id (для ответа/скрытия), текст, автор, подобранное правило и заготовка ответа. " +
       "Сюда же попадают ответы в ветках, где человек продолжает разговор после нашего ответа: у них есть поле thread — на чей комментарий это ответ и наш последний ответ в ветке перед ним.",
     {
@@ -742,6 +749,7 @@ export function buildServer(ctx: ApiKeyContext) {
       const rows = await listComments(acc.id, status, limit);
       return {
         account: "@" + acc.username,
+        platform: acc.platform,
         count: rows.length,
         comments: rows.map((r) => ({
           id: r.id,
@@ -772,7 +780,7 @@ export function buildServer(ctx: ApiKeyContext) {
 
   tool(
     "reply_comment",
-    "Ответить на комментарий (ПУБЛИЧНО, необратимо) и/или отправить автору одно личное сообщение (до 7 дней после комментария). " +
+    "Ответить на комментарий (ПУБЛИЧНО, необратимо) и/или отправить автору одно личное сообщение (до 7 дней после комментария; только Instagram — на YouTube личных сообщений нет). " +
       "Если это ответ в ветке (у него есть thread в list_comments), ответ уйдёт в ту же ветку с упоминанием @автора в начале. Покажи пользователю текст до отправки.",
     {
       brand: brandArg,
@@ -785,6 +793,8 @@ export function buildServer(ctx: ApiKeyContext) {
       const brand = await pickBrand(ctx, b);
       const c = await ownComment(brand, comment_id);
       if (!reply?.trim() && !dm?.trim()) throw new ToolError("Нужен reply и/или dm");
+      if (dm?.trim() && c.account_platform === "youtube")
+        throw new ToolError("На YouTube нет личных сообщений: ответьте публично (reply)");
       if (c.username && c.account_username && c.username.toLowerCase() === c.account_username.toLowerCase())
         throw new ToolError("Это наш собственный комментарий");
       // Защита от двойного ответа — по самому комментарию: у ответа в ветке свой статус, родитель не мешает.
@@ -800,21 +810,21 @@ export function buildServer(ctx: ApiKeyContext) {
     }
   );
 
-  tool("hide_comment", "Скрыть комментарий (автор его не увидит) или вернуть (hide=false).", { brand: brandArg, comment_id: z.string().uuid(), hide: z.boolean().default(true) }, { external: true, idempotent: true }, async ({ brand: b, comment_id, hide }) => {
+  tool("hide_comment", "Скрыть комментарий или вернуть (hide=false). Instagram: другие его не видят. YouTube: комментарий уходит на проверку (зрители не видят), hide=false публикует его — так же публикуются комментарии, которые YouTube придержал сам (hidden=true в list_comments).", { brand: brandArg, comment_id: z.string().uuid(), hide: z.boolean().default(true) }, { external: true, idempotent: true }, async ({ brand: b, comment_id, hide }) => {
     const brand = await pickBrand(ctx, b);
     await ownComment(brand, comment_id);
     const r = await perform(comment_id, hide ? { hide: true } : { unhide: true });
     return { ok: r.ok, errors: r.errors };
   });
 
-  tool("ignore_comment", "Пометить комментарий как не требующий ответа (в Instagram ничего не отправляется).", { brand: brandArg, comment_id: z.string().uuid() }, { idempotent: true }, async ({ brand: b, comment_id }) => {
+  tool("ignore_comment", "Пометить комментарий как не требующий ответа (на площадку ничего не отправляется).", { brand: brandArg, comment_id: z.string().uuid() }, { idempotent: true }, async ({ brand: b, comment_id }) => {
     const brand = await pickBrand(ctx, b);
     await ownComment(brand, comment_id);
     await ignoreComment(comment_id);
     return { ok: true };
   });
 
-  tool("sync_comments", "Подтянуть из Instagram комментарии, которые не дошли вебхуком (обычно не нужно: опрос идёт раз в 15 минут).", { brand: brandArg, account: accountArg }, { external: true, idempotent: true }, async ({ brand: b, account }) => {
+  tool("sync_comments", "Подтянуть свежие комментарии из Instagram (не дошедшие вебхуком) или YouTube (у него только опрос). Обычно не нужно: опрос идёт раз в 15 минут.", { brand: brandArg, account: accountArg }, { external: true, idempotent: true }, async ({ brand: b, account }) => {
     const brand = await pickBrand(ctx, b);
     const acc = await pickAccount(brand, account);
     return { account: "@" + acc.username, ...(await syncComments(acc.id)) };
@@ -922,7 +932,7 @@ export function buildServer(ctx: ApiKeyContext) {
   tool("list_comment_rules", "Правила автоответа бренда: ключевые слова → ответ / личное сообщение / скрытие.", { brand: brandArg }, { readOnly: true }, async ({ brand: b }) => {
     const brand = await pickBrand(ctx, b);
     return q(
-      `select r.id, r.name, r.keywords, r.action, r.reply_text, r.dm_text, r.auto, r.active, r.priority, coalesce('@' || a.username, 'все аккаунты') as scope
+      `select r.id, r.name, r.keywords, r.action, r.reply_text, r.dm_text, r.auto, r.active, r.priority, coalesce('@' || a.username || case when a.platform = 'youtube' then ' (YouTube)' else '' end, 'все аккаунты Instagram') as scope
          from comment_rules r left join social_accounts a on a.id=r.account_id where r.workspace_id=$1 order by r.priority, r.created_at`,
       [brand.id]
     );
@@ -938,7 +948,7 @@ export function buildServer(ctx: ApiKeyContext) {
       action: z.enum(["reply", "reply_dm", "dm", "hide"]),
       reply_text: z.string().max(2200).optional(),
       dm_text: z.string().max(1000).optional(),
-      account: z.string().optional().describe("Только для этого аккаунта; без него — для всех аккаунтов бренда"),
+      account: z.string().optional().describe("Только для этого аккаунта; без него — для всех Instagram-аккаунтов бренда (на YouTube действуют только правила его аккаунта, действия dm и reply_dm там не работают)"),
       auto: z.boolean().default(false),
       priority: z.number().int().default(100),
     },
@@ -946,6 +956,8 @@ export function buildServer(ctx: ApiKeyContext) {
     async (a) => {
       const brand = await pickBrand(ctx, a.brand);
       const acc = a.account ? await pickAccount(brand, a.account) : null;
+      if (acc?.platform === "youtube" && (a.action === "dm" || a.action === "reply_dm"))
+        throw new ToolError("На YouTube нет личных сообщений: для YouTube-аккаунта доступны действия reply и hide");
       if ((a.action === "reply" || a.action === "reply_dm") && !a.reply_text?.trim()) throw new ToolError("Для этого действия нужен reply_text");
       if ((a.action === "reply_dm" || a.action === "dm") && !a.dm_text?.trim()) throw new ToolError("Для этого действия нужен dm_text");
       const row = await one<any>(

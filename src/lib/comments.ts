@@ -1,9 +1,12 @@
-// Комментарии Instagram: приём (вебхук и опрос), правила, ответы, скрытие, личные сообщения.
+// Комментарии Instagram и YouTube: приём (вебхук и опрос), правила, ответы, скрытие, личные сообщения.
 // Автоответ срабатывает ТОЛЬКО по правилу с галочкой auto и только один раз — при первом появлении комментария.
+// YouTube: только опрос, личных сообщений нет, лидов из комментариев не заводим (связаться с автором можно
+// только публичным ответом), общие правила бренда (кодовые фразы под Instagram) не применяются — только правила этого аккаунта.
 import { answeredAfter, threadAwaits, withMention, type OurThreadReply } from "./commentThreads";
 import { decrypt } from "./crypto";
 import { one, q } from "./db";
 import { leadFromComment } from "./leads";
+import { youtubeAccessToken } from "./youtubeAuth";
 import { publisherFor } from "@/publishers";
 
 const AUTO_PER_HOUR = Number(process.env.COMMENT_AUTO_PER_HOUR) || 15;
@@ -40,8 +43,13 @@ async function accountCtx(accountId: string): Promise<AccountCtx> {
     [accountId]
   );
   if (!a) throw new Error("Аккаунт не найден или не активен");
-  return { id: a.id, workspace_id: a.workspace_id, external_id: a.external_id, username: a.username, platform: a.platform, token: decrypt(a.token_enc) };
+  // У YouTube access-токен живёт час: берём действующий (при необходимости он обновится).
+  const token = a.platform === "youtube" ? await youtubeAccessToken(a.id) : decrypt(a.token_enc);
+  return { id: a.id, workspace_id: a.workspace_id, external_id: a.external_id, username: a.username, platform: a.platform, token };
 }
+
+/** Площадка с личными сообщениями под комментарием и правилами бренда (кодовые фразы, лиды). */
+const isInstagram = (acc: Pick<AccountCtx, "platform">) => acc.platform === "instagram";
 
 const norm = (s: string) => s.toLowerCase().replace(/ё/g, "е");
 
@@ -107,13 +115,16 @@ export function render(tpl: string | null | undefined, c: { username?: string | 
   return (tpl ?? "").replace(/\{username\}/gi, c.username ? `@${c.username}` : "").replace(/\s+/g, " ").trim();
 }
 
-/** Первое подходящее правило: аккаунтное раньше общего, дальше по приоритету. Ключевое слово «*» — любой комментарий. */
-export async function findRule(workspaceId: string, accountId: string, text: string): Promise<Rule | null> {
+/**
+ * Первое подходящее правило: аккаунтное раньше общего, дальше по приоритету. Ключевое слово «*» — любой комментарий.
+ * accountOnly — только правила этого аккаунта (YouTube: общие правила бренда написаны под Instagram).
+ */
+export async function findRule(workspaceId: string, accountId: string, text: string, accountOnly = false): Promise<Rule | null> {
   const rules = await q<Rule & { account_id: string | null }>(
     `select id, name, keywords, action, reply_text, dm_text, auto, account_id from comment_rules
-      where workspace_id=$1 and active and (account_id is null or account_id=$2)
+      where workspace_id=$1 and active and (account_id=$2 or (account_id is null and not $3::boolean))
       order by (account_id is null), priority, created_at`,
-    [workspaceId, accountId]
+    [workspaceId, accountId, accountOnly]
   );
   const t = norm(text);
   return rules.find((r) => r.keywords.some((k) => k.trim() === "*" || (k.trim() && t.includes(norm(k.trim()))))) ?? null;
@@ -148,14 +159,16 @@ export async function ingestComment(
   // Правила (и автоответ) — только для комментариев верхнего уровня: в ветке человек отвечает на наш ответ, ему нужен живой ответ.
   if (status !== "new" || c.parent_id) return { id: row.id, created: true, status };
 
-  const rule = await findRule(acc.workspace_id, acc.id, c.text);
+  const ig = isInstagram(acc);
+  const rule = await findRule(acc.workspace_id, acc.id, c.text, !ig);
   if (rule) {
     await q("update ig_comments set matched_rule_id=$2, suggested_reply=$3, suggested_dm=$4, updated_at=now() where id=$1", [
       row.id, rule.id, rule.action === "hide" || rule.action === "dm" ? null : render(rule.reply_text, c),
-      rule.action === "reply_dm" || rule.action === "dm" ? render(rule.dm_text, c) : null,
+      ig && (rule.action === "reply_dm" || rule.action === "dm") ? render(rule.dm_text, c) : null,
     ]);
     // Кодовая фраза = заявка: заводим лид (правило «скрыть» и правило на любой комментарий «*» лидов не дают).
-    if (rule.action !== "hide" && !rule.keywords.some((k) => k.trim() === "*") && source !== "test") {
+    // На YouTube лида не заводим: написать автору лично нельзя, он сам придёт в бот по ссылке с меткой yt.
+    if (ig && rule.action !== "hide" && !rule.keywords.some((k) => k.trim() === "*") && source !== "test") {
       try {
         await leadFromComment(row.id, rule.name);
       } catch (e) {
@@ -197,7 +210,7 @@ async function autoRun(acc: AccountCtx, commentId: string, rule: Rule) {
   }
   await perform(commentId, {
     reply: rule.action === "reply" || rule.action === "reply_dm" ? render(rule.reply_text, c) : undefined,
-    dm: rule.action === "reply_dm" || rule.action === "dm" ? render(rule.dm_text, c) : undefined,
+    dm: isInstagram(acc) && (rule.action === "reply_dm" || rule.action === "dm") ? render(rule.dm_text, c) : undefined,
     hide: rule.action === "hide",
   }, true);
 }
@@ -220,7 +233,8 @@ export async function perform(
 
   if (what.hide || what.unhide) {
     try {
-      await pub.hideComment!(c.external_id, Boolean(what.hide), acc.token);
+      if (!pub.hideComment) throw new Error("на этой площадке скрывать нельзя");
+      await pub.hideComment(c.external_id, Boolean(what.hide), acc.token);
       set("hidden", Boolean(what.hide));
       if (what.hide) status = "hidden";
       await log(commentId, what.hide ? "hide" : "unhide", true, {}, auto);
@@ -231,10 +245,11 @@ export async function perform(
   }
   let replyText: string | undefined;
   if (what.reply?.trim()) {
-    // Ответ в ветке: ответить на ответ Instagram не даёт — пишем в ветку родителя и упоминаем автора.
+    // Ответ в ветке: ответить на ответ Instagram и YouTube не дают — пишем в ветку родителя и упоминаем автора.
     const text = c.parent_id ? withMention(what.reply, c.username) : what.reply.trim();
     try {
-      const r = await pub.replyToComment!(c.parent_id ?? c.external_id, text, acc.token);
+      if (!pub.replyToComment) throw new Error("на этой площадке отвечать нельзя");
+      const r = await pub.replyToComment(c.parent_id ?? c.external_id, text, acc.token);
       set("reply_text", text);
       set("reply_external_id", r.id);
       sets.push("replied_at=now()");
@@ -248,7 +263,9 @@ export async function perform(
   }
   if (what.dm?.trim()) {
     try {
-      await pub.privateReply!(acc.external_id, c.external_id, what.dm.trim(), acc.token);
+      if (!pub.privateReply)
+        throw new Error(acc.platform === "youtube" ? "на YouTube нет личных сообщений" : "на этой площадке нет личных сообщений");
+      await pub.privateReply(acc.external_id, c.external_id, what.dm.trim(), acc.token);
       sets.push("dm_sent_at=now()");
       if (status === "new") status = "replied";
       await log(commentId, "dm", true, { text: what.dm.trim() }, auto);
@@ -300,7 +317,7 @@ export async function syncComments(accountId: string) {
     const ours = c.replies.some((r) => isOwn(acc, r));
     const r = await ingestComment(
       acc,
-      { external_id: c.external_id, media_id: c.media_id, media_permalink: c.media_permalink, username: c.username, text: c.text, commented_at: c.timestamp, hidden: c.hidden, already_replied: ours },
+      { external_id: c.external_id, media_id: c.media_id, media_permalink: c.media_permalink, username: c.username, from_id: c.from_id, text: c.text, commented_at: c.timestamp, hidden: c.hidden, already_replied: ours },
       "poll"
     );
     if (r) added++;
@@ -327,7 +344,7 @@ export async function syncComments(accountId: string) {
     for (const x of fresh) {
       const r = await ingestComment(
         acc,
-        { external_id: x.id, media_id: c.media_id, media_permalink: c.media_permalink, parent_id: c.external_id, username: x.username, text: x.text, commented_at: x.timestamp, hidden: x.hidden },
+        { external_id: x.id, media_id: c.media_id, media_permalink: c.media_permalink, parent_id: c.external_id, username: x.username, from_id: x.from_id ?? null, text: x.text, commented_at: x.timestamp, hidden: x.hidden },
         "poll"
       );
       if (r) added++;
@@ -348,6 +365,9 @@ export async function syncComments(accountId: string) {
 }
 
 /* ── Выдача: MCP list_comments и страница «Комментарии» ── */
+
+/** Аккаунты, у которых есть раздел комментариев. */
+export const COMMENT_PLATFORMS = ["instagram", "youtube"] as const;
 
 export type CommentFilter = "new" | "done" | "all" | "ignored";
 /** Комментарий написан самим аккаунтом (наши ответы тоже лежат в ig_comments со статусом «ignored»). */

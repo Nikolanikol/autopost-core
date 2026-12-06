@@ -180,8 +180,8 @@ MCP-сервер autopost-core ставит посты в Instagram (напря�
 }
 ```
 
-Сначала вызовите с `dry_run: true`, затем без него. Комментарии и сообщения Threads, YouTube и TikTok через
-API не доступны — только Instagram.
+Сначала вызовите с `dry_run: true`, затем без него. Комментарии и сообщения Threads и TikTok через
+API не доступны. Комментарии YouTube ядро читает напрямую из YouTube API, без Buffer — [YOUTUBE.md](YOUTUBE.md).
 
 Не проверено на живом Buffer: значения enum `YoutubePrivacy` (кроме `public`, значения по умолчанию) и
 `PostType` в справочнике не перечислены, поэтому `unlisted` / `private` передаются по аналогии с YouTube;

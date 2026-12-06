@@ -8,10 +8,12 @@ import { addSlotsAction, deleteSlotAction, toggleAccountAction } from "../action
 import { AddAccountForm } from "./AddAccountForm";
 import { Button, Check, Input } from "@/components/ui";
 import { tiktokConfigured, tiktokRedirectUri } from "@/lib/tiktokAuth";
+import { youtubeConfigured, youtubeRedirectUri } from "@/lib/youtubeAuth";
 
 export const dynamic = "force-dynamic";
 
 const STATUS: Record<string, string> = { active: "активен", needs_reauth: "нужно переподключить", disabled: "выключен" };
+const PLATFORM: Record<string, string> = { instagram: "Instagram", tiktok: "TikTok (черновики)", youtube: "YouTube (комментарии)" };
 
 // Лимит публикаций спрашиваем у Instagram: это сетевой запрос, поэтому страница не ждёт его —
 // ячейка догружается потоком (Suspense), ответ кэшируется на 10 минут, запрос обрывается через 4 секунды.
@@ -38,12 +40,18 @@ async function QuotaCell({ account }: { account: any }) {
   return <>{await quotaText(account)}</>;
 }
 
-export default async function AccountsPage({ searchParams }: { searchParams: Promise<{ tiktok_ok?: string; tiktok_error?: string }> }) {
+export default async function AccountsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ tiktok_ok?: string; tiktok_error?: string; youtube_ok?: string; youtube_error?: string }>;
+}) {
   const sp = await searchParams;
   const ws = await defaultWorkspaceId();
   const accounts = await listAccounts(ws);
   const tz = await workspaceTz(ws);
-  const slots = await Promise.all(accounts.map((a: any) => listSlots(a.id)));
+  // Слоты нужны только аккаунтам, куда ядро публикует само: YouTube подключён ради комментариев.
+  const posting = accounts.filter((a: any) => a.platform !== "youtube");
+  const slots = await Promise.all(posting.map((a: any) => listSlots(a.id)));
 
   return (
     <>
@@ -60,7 +68,7 @@ export default async function AccountsPage({ searchParams }: { searchParams: Pro
             {accounts.map((a: any, i: number) => (
               <tr key={a.id}>
                 <td>@{a.username}<div className="muted small">id {a.external_id}</div></td>
-                <td>{a.platform === "instagram" ? "Instagram" : a.platform === "tiktok" ? "TikTok (черновики)" : a.platform}</td>
+                <td>{PLATFORM[a.platform] ?? a.platform}</td>
                 <td><span className={`chip s-${a.status}`}>{STATUS[a.status] ?? a.status}</span></td>
                 <td className="small">{a.status === "active" ? <Suspense fallback={<span className="muted">…</span>}><QuotaCell account={a} /></Suspense> : "—"}</td>
                 <td>
@@ -82,7 +90,7 @@ export default async function AccountsPage({ searchParams }: { searchParams: Pro
         Время в поясе workspace ({tz}). Посты с расписанием «в ближайший слот» (из интерфейса или API{" "}
         <code>&quot;schedule&quot;: &quot;next_slot&quot;</code>) встают в первый свободный слот.
       </p>
-      {accounts.map((a: any, i: number) => (
+      {posting.map((a: any, i: number) => (
         <div key={a.id} className="card">
           <b>@{a.username}</b>
           <div className="slots">
@@ -124,6 +132,27 @@ export default async function AccountsPage({ searchParams }: { searchParams: Pro
         ) : (
           <div className="muted small">
             Задайте <code>TIKTOK_CLIENT_KEY</code> и <code>TIKTOK_CLIENT_SECRET</code> в .env (инструкция — docs/TIKTOK.md).
+          </div>
+        )}
+      </div>
+      <h3>YouTube</h3>
+      <div className="card">
+        {sp.youtube_ok !== undefined && <div className="alert ok">Подключён канал YouTube @{sp.youtube_ok}</div>}
+        {sp.youtube_error && <div className="alert bad">YouTube: {sp.youtube_error}</div>}
+        {youtubeConfigured() ? (
+          <>
+            <div className="muted small">
+              Только комментарии: читать, отвечать от имени канала, скрывать на проверку. Ролики на YouTube по-прежнему
+              публикуются через Buffer. При входе выберите аккаунт Google, которому принадлежит канал (если канал на аккаунте
+              бренда — выберите сам канал). Redirect URI в Google Cloud: <code>{youtubeRedirectUri()}</code>
+            </div>
+            <div style={{ marginTop: 12 }}>
+              <a href="/api/oauth/youtube/start"><Button type="button">Подключить YouTube</Button></a>
+            </div>
+          </>
+        ) : (
+          <div className="muted small">
+            Задайте <code>GOOGLE_CLIENT_ID</code> и <code>GOOGLE_CLIENT_SECRET</code> в .env (инструкция — docs/YOUTUBE.md).
           </div>
         )}
       </div>

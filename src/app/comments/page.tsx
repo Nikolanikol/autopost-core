@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { countComments, listComments, type CommentFilter } from "@/lib/comments";
+import { COMMENT_PLATFORMS, countComments, listComments, type CommentFilter } from "@/lib/comments";
 import { defaultWorkspaceId, q } from "@/lib/db";
 import { leadsByUsername, STAGES } from "@/lib/leads";
 import { workspaceTz } from "@/lib/slots";
@@ -30,18 +30,20 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
   const sp = await searchParams;
   const ws = await defaultWorkspaceId();
   const tz = await workspaceTz(ws);
-  const accounts = await q<{ id: string; username: string | null; status: string }>(
-    "select id, username, status from social_accounts where workspace_id=$1 and platform='instagram' order by username",
-    [ws]
+  const accounts = await q<{ id: string; username: string | null; status: string; platform: string }>(
+    "select id, username, status, platform from social_accounts where workspace_id=$1 and platform = any($2::text[]) order by platform, username",
+    [ws, COMMENT_PLATFORMS]
   );
   if (accounts.length === 0)
     return (
       <>
         <h1>Комментарии</h1>
-        <div className="card muted">Нет Instagram-аккаунтов.</div>
+        <div className="card muted">Нет аккаунтов Instagram или YouTube.</div>
       </>
     );
   const acc = accounts.find((a) => a.id === sp.account) ?? accounts.find((a) => a.status === "active") ?? accounts[0];
+  // YouTube: только опрос (вебхуков нет), личных сообщений нет, «скрыть» = на проверку, лидов из комментариев не заводим.
+  const yt = acc.platform === "youtube";
   const tab: CommentFilter = sp.t && sp.t in TABS ? (sp.t as CommentFilter) : "new";
   const href = (o: Record<string, string>) => `/comments?${new URLSearchParams({ account: acc.id, t: tab, ...o })}`;
 
@@ -60,7 +62,7 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
           <Link href="/comments/rules" className="pill">Правила автоответа</Link>
           <form action={syncCommentsAction}>
             <input type="hidden" name="account_id" value={acc.id} />
-            <Button className="ghost small" style={{ padding: "4px 12px" }} title="Подтянуть комментарии, которые не дошли вебхуком">Обновить</Button>
+            <Button className="ghost small" style={{ padding: "4px 12px" }} title={yt ? "Подтянуть свежие комментарии с YouTube" : "Подтянуть комментарии, которые не дошли вебхуком"}>Обновить</Button>
           </form>
         </div>
       </div>
@@ -68,7 +70,7 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
       <div className="row" style={{ margin: "12px 0", gap: 8 }}>
         {accounts.map((a) => (
           <Link key={a.id} href={`/comments?${new URLSearchParams({ account: a.id, t: tab })}`} className={`pill ${a.id === acc.id ? "on" : ""}`}>
-            @{a.username}
+            @{a.username}{a.platform === "youtube" ? " · YouTube" : ""}
           </Link>
         ))}
         <span style={{ flex: 1 }} />
@@ -81,7 +83,11 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
 
       {rows.length === 0 && (
         <div className="card muted">
-          {tab === "new" ? "Новых комментариев нет. Они появляются сразу по вебхуку, а «Обновить» подтягивает пропущенные." : "Пока пусто."}
+          {tab === "new"
+            ? yt
+              ? "Новых комментариев нет. YouTube проверяется раз в 15 минут, «Обновить» подтягивает сразу."
+              : "Новых комментариев нет. Они появляются сразу по вебхуку, а «Обновить» подтягивает пропущенные."
+            : "Пока пусто."}
         </div>
       )}
 
@@ -106,7 +112,7 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
                   <Link href={`/leads?${new URLSearchParams({ q: c.username ?? "", t: "all" })}`} className="chip" title="Этот человек уже в лидах">
                     лид · {STAGES[lead.stage]}
                   </Link>
-                ) : c.username && !c.hidden ? (
+                ) : c.username && !c.hidden && !yt ? (
                   <form action={leadFromCommentAction}>
                     <input type="hidden" name="id" value={c.id} />
                     <button className="chip" style={{ border: 0, cursor: "pointer", font: "inherit", fontSize: 12 }} title="Это заявка: завести лида">
@@ -114,7 +120,7 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
                     </button>
                   </form>
                 ) : null}
-                <span className={`chip ${st.cls}`}>{st.label}{c.hidden && c.status !== "hidden" ? " · скрыт" : ""}</span>
+                <span className={`chip ${st.cls}`}>{st.label}{c.hidden && c.status !== "hidden" ? (yt ? " · на проверке" : " · скрыт") : ""}</span>
               </span>
             </div>
             {c.parent_id && (
@@ -157,18 +163,31 @@ export default async function CommentsPage({ searchParams }: { searchParams: Pro
                   placeholder={c.parent_id ? `Ответ в ветку — @${c.username ?? "автор"} подставится в начале сам` : "Ответ в комментариях"}
                   style={{ minHeight: 64 }}
                 />
-                <Check name="with_dm" defaultChecked={Boolean(c.suggested_dm)}>ещё отправить личное сообщение (одно, в течение 7 дней)</Check>
-                <Area name="dm" defaultValue={c.suggested_dm ?? ""} placeholder="Текст личного сообщения" style={{ minHeight: 56 }} />
+                {!yt && (
+                  <>
+                    <Check name="with_dm" defaultChecked={Boolean(c.suggested_dm)}>ещё отправить личное сообщение (одно, в течение 7 дней)</Check>
+                    <Area name="dm" defaultValue={c.suggested_dm ?? ""} placeholder="Текст личного сообщения" style={{ minHeight: 56 }} />
+                  </>
+                )}
+                {yt && c.hidden && (
+                  <div className="muted small">Комментарий на проверке: зрители его не видят. «Опубликовать» покажет его на YouTube.</div>
+                )}
                 <div className="row" style={{ gap: 8, marginTop: 8 }}>
                   <Button>Отправить</Button>
-                  <Button className="ghost" formAction={hideCommentAction}>Скрыть</Button>
+                  {c.hidden ? (
+                    <Button className="ghost" formAction={unhideCommentAction}>{yt ? "Опубликовать" : "Показать снова"}</Button>
+                  ) : (
+                    <Button className="ghost" formAction={hideCommentAction} title={yt ? "Отправить на проверку: зрители не увидят, вернуть можно" : undefined}>
+                      Скрыть
+                    </Button>
+                  )}
                   {open && <Button className="ghost" formAction={ignoreCommentAction}>Пропустить</Button>}
                 </div>
               </form>
             ) : c.hidden ? (
               <form action={unhideCommentAction} style={{ marginTop: 8 }}>
                 <input type="hidden" name="id" value={c.id} />
-                <Button className="ghost small" style={{ padding: "4px 10px" }}>Показать снова</Button>
+                <Button className="ghost small" style={{ padding: "4px 10px" }}>{yt ? "Опубликовать" : "Показать снова"}</Button>
               </form>
             ) : null}
           </div>

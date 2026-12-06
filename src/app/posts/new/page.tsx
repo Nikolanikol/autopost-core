@@ -9,7 +9,8 @@ export const dynamic = "force-dynamic";
 
 export default async function NewPostPage() {
   const ws = await defaultWorkspaceId();
-  const accounts = (await listAccounts(ws)).filter((a: any) => a.status === "active");
+  // YouTube-аккаунт подключён только для комментариев: ролики туда идут через каналы Buffer.
+  const accounts = (await listAccounts(ws)).filter((a: any) => a.status === "active" && a.platform !== "youtube");
   let bufferChannels: Awaited<ReturnType<typeof listBufferChannels>>["channels"] = [];
   if (await hasBufferApiKey(ws)) {
     try {

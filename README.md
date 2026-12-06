@@ -2,8 +2,8 @@
 
 Своё ядро автопостинга: очередь публикаций, интерфейс и API для генераторов контента.
 Сейчас: **Instagram (фото, Reels, истории)**, календарь, слоты расписания, медиатека с загрузкой,
-шаблоны, уведомления в Telegram и вебхуки; Threads, YouTube и TikTok — через Buffer; комментарии,
-личные сообщения и раздел «Лиды» (CRM AXIS, [docs/LEADS.md](docs/LEADS.md)). Проект и этапы —
+шаблоны, уведомления в Telegram и вебхуки; Threads, YouTube и TikTok — через Buffer; комментарии
+Instagram и YouTube ([docs/YOUTUBE.md](docs/YOUTUBE.md)), личные сообщения и раздел «Лиды» (CRM AXIS, [docs/LEADS.md](docs/LEADS.md)). Проект и этапы —
 [docs/DESIGN.md](docs/DESIGN.md), что и зачем менялось — [docs/CHANGELOG.md](docs/CHANGELOG.md).
 
 ## Запуск локально

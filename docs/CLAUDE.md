@@ -34,7 +34,7 @@ claude mcp add --transport http --scope user autopost https://post.dkmatrix.com/
 | Аккаунты | `list_accounts`, `get_slots`, `set_slots`, `add_media` |
 | Очередь и посты | `list_queue`, `get_post`, `create_post` (в т.ч. `dry_run`), `reschedule_post`, `cancel_post`, `retry_post` |
 | Аналитика | `analytics_summary`, `analytics_top_posts`, `analytics_audience`, `analytics_online_hours`, `analytics_refresh` |
-| Комментарии | `list_comments`, `reply_comment`, `hide_comment`, `ignore_comment`, `sync_comments` |
+| Комментарии | `list_comments`, `reply_comment`, `hide_comment`, `ignore_comment`, `sync_comments` — Instagram и YouTube (для YouTube укажите его `account`; личных сообщений там нет, см. [YOUTUBE.md](YOUTUBE.md)) |
 | Личные сообщения | `list_conversations`, `get_conversation`, `reply_message`, `ignore_conversation`, `sync_messages` (ответить можно в течение 24 часов после сообщения человека) |
 | Правила автоответа | `list_comment_rules`, `create_comment_rule`, `update_comment_rule`, `delete_comment_rule` |
 | Лиды | `list_leads`, `create_lead`, `update_lead` (кодовая фраза и новое сообщение в директ заводят лида сами; бот и сайт — `POST /api/v1/leads`) |
